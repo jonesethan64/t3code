@@ -86,6 +86,7 @@ import {
   type ListDataSourceConfig,
   type ListItem,
   type ListRenderers,
+  useRootContext,
   type ViewRef,
   View,
 } from "nitro-ui-renderer";
@@ -281,16 +282,20 @@ const chatRenderers: ListRenderers<Rows> = {
 function measureChatRows(
   rows: ListDataSource<Rows>,
   viewport: number,
-  setGap: (height: number) => void,
+  setGap: (height: number, firstRow?: ViewRef) => void,
 ) {
   const views = new Map<string, ViewRef>();
   let frame: number | undefined;
   function measure() {
     frame = undefined;
     let remaining = viewport;
+    let hasGap = false;
     for (let i = 0; i < rows.itemCount; i++) {
       const item = rows.getItem(i);
-      if (item.type === "shelfGap") continue;
+      if (item.type === "shelfGap") {
+        hasGap = true;
+        continue;
+      }
       const height = views.get(item.key)?.getFrame().height;
       if (!height) {
         remaining = 0;
@@ -298,7 +303,9 @@ function measureChatRows(
       }
       remaining -= height;
     }
-    setGap(Math.max(0, Math.floor(remaining)));
+    const gap = Math.max(0, Math.floor(remaining));
+    const fitting = gap > 0 && !hasGap && rows.itemCount > 0;
+    setGap(gap, fitting ? views.get(rows.getItem(0).key) : undefined);
   }
   function schedule() {
     frame ??= requestAnimationFrame(measure);
@@ -1234,20 +1241,32 @@ function ChatsContent() {
   );
   const listHeight =
     height - listBottomPadding - (Platform.OS === "ios" ? insets.top + insets.bottom : 0);
+  const controller = useRootContext();
+  const [listKey, setListKey] = useState(0);
   const [shelfGap, setShelfGap] = useState(0);
   const canFit =
     items.length * SHELF_MIN_HEIGHT < listHeight &&
     (layout.workingCount > 0 || layout.snoozedCount > 0 || layout.settledCount > 0);
-  const spacing = useMemo(
-    () => (canFit && width > 0 ? measureChatRows(rows, listHeight, setShelfGap) : null),
-    [canFit, rows, listHeight, width],
-  );
+  if (!canFit && shelfGap > 0) setShelfGap(0);
+  const spacing = useMemo(() => {
+    if (!canFit || width <= 0) return null;
+    return measureChatRows(rows, listHeight, (nextGap, firstRow) => {
+      // Nitro restores the first visible cell's offset even when collapsing a shelf removes
+      // the entire scroll range. Reset only a newly fitting list still scrolled past its start.
+      if (Platform.OS === "ios" && firstRow) {
+        const top = controller.view.getFrameInWindow().y + insets.top;
+        if (firstRow.getFrameInWindow().y < top - 1) setListKey((key) => key + 1);
+      }
+      setShelfGap(nextGap);
+    });
+  }, [canFit, rows, listHeight, width, controller, insets.top]);
   useLayoutEffect(() => spacing?.subscribe(), [spacing]);
   const gap = spacing === null ? 0 : shelfGap;
   const renderers = spacing?.renderers ?? chatRenderers;
   const chatsList = useMemo(
     () => (
       <List
+        key={listKey}
         dataSource={rows}
         renderers={renderers}
         estimatedItemSize={72}
@@ -1260,7 +1279,7 @@ function ChatsContent() {
         layout={{ flex: 1 }}
       />
     ),
-    [rows, renderers, insets.left, insets.right, listBottomPadding],
+    [listKey, rows, renderers, insets.left, insets.right, listBottomPadding],
   );
 
   const hasAnyThreads =
