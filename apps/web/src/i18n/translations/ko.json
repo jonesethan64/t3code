@@ -14973,6 +14973,88 @@
     ]
   ],
   "095a31bac63ac346": "스레드 풀 리퀘스트를 업데이트할 수 없습니다",
+  "2c844cf9a68e27fe": "GPT-6.3 Astra",
+  "d09adf965b61db9e": "Astra 6.3",
+  "a4ca47c4b8729573": "Gemini 4 Neon",
+  "86dc6e93e5c9b437": "Gemini 4",
+  "76ae4b8f7d12732d": "Claude Opus 5.5",
+  "826deb7fd6e8d7e8": "Opus 5.5",
+  "f8e3dd9244b2b280": "Claude Sonnet 5.5",
+  "f733daff491b98ae": "Sonnet 5.5",
+  "e6a5bc95a3a456dc": "Project not found",
+  "60cfd9905f5b56bb": ["Register \"", ["project"], "\" in T3 Code before kicking off this task."],
+  "2bb5dc5a189602bb": "Roadmap",
+  "682208fa285104d5": "Roadmap breadcrumb",
+  "874cce5b37a27364": "Restore default roadmap tasks for all 3 games",
+  "c64ab020a8d1c210": "모델",
+  "c1fb7371a12d6774": "Verifier",
+  "2ec9f3f6f8bd464e": ["Verifier: ", ["label"]],
+  "21eabc2cffe27f99": "Task title (e.g. Ronin widebody wheel-arch overhaul)",
+  "665991910c13a239": "Track",
+  "c21208a62ece0abd": "Estimated weekly quota %",
+  "992061f38f25c8ea": "Task scope & acceptance criteria (pre-filled into the thread prompt on Kick off)",
+  "e3dfe0b99cc201ff": "Status filter",
+  "da6732197a0ef1d3": "Model filter",
+  "55d105f2d6dfa0af": "Search tasks...",
+  "aa6c6a5175d8b90f": ["Cycle status for ", ["title"]],
+  "a71dbfe78544267d": [["title"], " 삭제"],
+  "c52aa90725eb6943": "Roadmap",
+  "ec177e03ebeee1f6": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " active · ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " queued ·",
+    " ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    " done"
+  ],
+  "9f5028cc4b8fa000": "Add task",
+  "da3be771744c28c1": "Live Pace Advisor (from Burndown)",
+  "a196f41135a9fecc": "Top pick",
+  "52856a96ca5f60cf": [
+    "Safe today: ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "%"
+  ],
+  "cf48865c06c0f402": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " queued"
+  ],
+  "9fe1efbaba2e07b7": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " active · ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " queued"
+  ],
+  "766c9feec17a0ebb": "Save task",
+  "2543655df54b5176": "Active",
+  "3c6c746fd9d96b14": "Queued",
+  "622a159ad0eabdcb": "Running",
+  "a65ad03dda72be9a": "All",
+  "846db57c25342778": "All models",
+  "ec68edf44536228d": "No tasks match the current filters.",
+  "f6c3aab6f0aed8b2": "Kick off",
   "8ea93270a64cab1d": "프로젝트 내용 검색…",
   "3a69e037cacc240b": [["project"], "에서 파일 내용 검색"],
   "add8167a1410648f": "대/소문자 구분",
@@ -15249,7 +15331,6 @@
   "da15b6249d6f5e8c": [["title"], " 보관 해제"],
   "ac6cda4a07280973": "스레드 보관을 해제하지 못했습니다",
   "d63271c7d563fbea": "삭제",
-  "a71dbfe78544267d": [["title"], " 삭제"],
   "e2bc2d1444889418": "보관된 스레드 작업 실패",
   "e15dec65e9af7991": "보관된 스레드 없음",
   "de02a440be900529": "보관한 스레드는 여기에 남아 있으며 언제든지 복원할 수 있습니다.",
@@ -17288,7 +17369,6 @@
   "ac497701853768ee": [["provider"], "이(가) 꺼져 있습니다."],
   "200ff55eaf23c2f1": [["provider"], "을(를) 사용할 수 없습니다."],
   "97c143e17621f8a1": "기본 모델이 저장되지 않았습니다",
-  "c64ab020a8d1c210": "모델",
   "3ff3dc70aa94787d": "이 프로젝트의 새 스레드에 사용할 모델입니다.",
   "d7aedaf2fd73c419": "자동으로 선택되는 새 스레드의 기본 모델입니다. 프로젝트별로 재정의할 수 있습니다.",
   "da6b32170d640ab8": "새 스레드의 기본 모델입니다. 프로젝트별로 재정의할 수 있습니다.",
@@ -21452,15 +21532,6 @@
   "2d6df2c6e75768cd": "Recommended Order",
   "d50e08bc0592f31b": "Pace delta vs custom target",
   "f256d224089a7086": "New profile",
-  "a196f41135a9fecc": "Top pick",
-  "52856a96ca5f60cf": [
-    "Safe today: ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    "%"
-  ],
   "d83a4a3f40f0e425": [
     "Resets ",
     {
