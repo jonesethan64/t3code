@@ -35,6 +35,7 @@ import {
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   buildPmRolePrompt,
+  modelOptionsForEffort,
   quickActionInstruction,
   readPmModelMap,
   readPmThreadMap,
@@ -121,7 +122,7 @@ export function RoadmapPmPane({
       const modelSelection: ModelSelection = {
         instanceId: ProviderInstanceId.make(modelSpec.instanceId),
         model: modelSpec.model,
-        options: modelSpec.options,
+        options: modelOptionsForEffort(selectedPmModel, modelSpec.defaultEffort),
       };
       const managedProjects = isPortfolio
         ? allProjects.map((p) => ({ name: p.title, workspaceRoot: p.workspaceRoot }))

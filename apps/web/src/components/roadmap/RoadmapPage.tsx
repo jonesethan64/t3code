@@ -48,17 +48,21 @@ import {
 } from "../WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import {
+  ROADMAP_EFFORT_LABELS,
+  ROADMAP_EFFORT_ORDER,
   ROADMAP_FILE_PATH,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   buildTaskKickoffPrompt,
   countDocumentTasks,
   createEmptyRoadmapDocument,
+  modelOptionsForEffort,
   nextTaskIdForDocument,
   nextTaskStatus,
   parseRoadmapDocument,
   serializeRoadmapDocument,
   type ProjectRoadmapDocument,
+  type RoadmapEffortLevel,
   type RoadmapMilestone,
   type RoadmapModelKey,
   type RoadmapTask,
@@ -114,6 +118,7 @@ export function RoadmapPage() {
   const [draftSummary, setDraftSummary] = useState("");
   const [draftAcceptance, setDraftAcceptance] = useState("");
   const [draftModel, setDraftModel] = useState<RoadmapModelKey>("astra");
+  const [draftEffort, setDraftEffort] = useState<RoadmapEffortLevel>("high");
   const [draftVerifier, setDraftVerifier] = useState<RoadmapModelKey>("gemini");
   const [draftQuota, setDraftQuota] = useState(8);
 
@@ -211,6 +216,7 @@ export function RoadmapPage() {
       acceptance,
       ownedPaths: [],
       model: draftModel,
+      effort: draftEffort,
       verifier: draftVerifier,
       estimatedQuotaPercent: Math.max(1, Math.min(50, draftQuota)),
       status: "todo",
@@ -266,6 +272,30 @@ export function RoadmapPage() {
     await writeProjectDocument(project, nextDoc);
   };
 
+  const handleUpdateTaskEffort = async (
+    project: EnvironmentProject,
+    milestoneId: string,
+    taskId: string,
+    effort: RoadmapEffortLevel,
+  ) => {
+    const doc = docsByProject[projectKeyOf(project)];
+    if (!doc) return;
+    const nextDoc: ProjectRoadmapDocument = {
+      ...doc,
+      milestones: doc.milestones.map((milestone) =>
+        milestone.id === milestoneId
+          ? {
+              ...milestone,
+              tasks: milestone.tasks.map((task) =>
+                task.id === taskId ? { ...task, effort } : task,
+              ),
+            }
+          : milestone,
+      ),
+    };
+    await writeProjectDocument(project, nextDoc);
+  };
+
   const handleDeleteTask = async (
     project: EnvironmentProject,
     milestoneId: string,
@@ -303,7 +333,7 @@ export function RoadmapPage() {
           {
             instanceId: ProviderInstanceId.make(spec.instanceId),
             model: spec.model,
-            options: spec.options,
+            options: modelOptionsForEffort(task.model, task.effort),
           },
           { replaceOptions: true },
         );
@@ -616,7 +646,7 @@ export function RoadmapPage() {
                       </Select>
                     </div>
 
-                    <div className="grid gap-2 sm:grid-cols-[1fr_90px]">
+                    <div className="grid gap-2 sm:grid-cols-[1fr_110px_90px]">
                       <input
                         type="text"
                         value={draftTitle}
@@ -625,6 +655,36 @@ export function RoadmapPage() {
                         className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
                         autoFocus
                       />
+                      <Select
+                        value={draftEffort}
+                        onValueChange={(value) => {
+                          if (
+                            value === "low" ||
+                            value === "medium" ||
+                            value === "high" ||
+                            value === "xhigh"
+                          ) {
+                            setDraftEffort(value);
+                          }
+                        }}
+                      >
+                        <SelectTrigger
+                          aria-label={gt`Effort level`}
+                          size="compact"
+                          variant="default"
+                        >
+                          <SelectValue>
+                            {gt`Effort: ${{ level: m(ROADMAP_EFFORT_LABELS[draftEffort]) }}`}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectPopup align="start" alignItemWithTrigger={false}>
+                          {ROADMAP_EFFORT_ORDER.map((level) => (
+                            <SelectItem key={level} value={level}>
+                              {m(ROADMAP_EFFORT_LABELS[level])}
+                            </SelectItem>
+                          ))}
+                        </SelectPopup>
+                      </Select>
                       <input
                         type="number"
                         min={1}
@@ -907,6 +967,45 @@ export function RoadmapPage() {
                                                   />
                                                   <span>{m(modelSpec.shortLabel)}</span>
                                                 </span>
+                                                <Select
+                                                  value={task.effort}
+                                                  onValueChange={(value) => {
+                                                    if (
+                                                      value === "low" ||
+                                                      value === "medium" ||
+                                                      value === "high" ||
+                                                      value === "xhigh"
+                                                    ) {
+                                                      void handleUpdateTaskEffort(
+                                                        project,
+                                                        milestone.id,
+                                                        task.id,
+                                                        value,
+                                                      );
+                                                    }
+                                                  }}
+                                                >
+                                                  <SelectTrigger
+                                                    aria-label={gt`Effort level for ${{ title: task.title }}`}
+                                                    size="xs"
+                                                    variant="ghost"
+                                                    className="w-auto min-w-0"
+                                                  >
+                                                    <SelectValue>
+                                                      {m(ROADMAP_EFFORT_LABELS[task.effort])}
+                                                    </SelectValue>
+                                                  </SelectTrigger>
+                                                  <SelectPopup
+                                                    align="end"
+                                                    alignItemWithTrigger={false}
+                                                  >
+                                                    {ROADMAP_EFFORT_ORDER.map((level) => (
+                                                      <SelectItem key={level} value={level}>
+                                                        {m(ROADMAP_EFFORT_LABELS[level])}
+                                                      </SelectItem>
+                                                    ))}
+                                                  </SelectPopup>
+                                                </Select>
                                                 <span className="text-3xs text-muted-foreground tabular-nums">
                                                   ~{task.estimatedQuotaPercent}% ·{" "}
                                                   {m(verifierSpec.shortLabel)}

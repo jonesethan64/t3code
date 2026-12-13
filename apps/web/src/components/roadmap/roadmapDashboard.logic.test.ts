@@ -83,6 +83,7 @@ describe("roadmapDashboard.logic", () => {
         acceptance: ["Zero perf regressions"],
         ownedPaths: ["Source/SwingClimb/"],
         model: "astra",
+        effort: "xhigh",
         verifier: "gemini",
         estimatedQuotaPercent: 12,
         status: "todo",
