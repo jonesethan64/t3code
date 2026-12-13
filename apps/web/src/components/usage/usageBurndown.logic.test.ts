@@ -1,36 +1,48 @@
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, ProviderDriverKind } from "@t3tools/contracts";
-import type { LimitAccount, LimitPool } from "@t3tools/shared/usageLimits";
+import type { LimitAccount, LimitPool, LimitPoolWindow } from "@t3tools/shared/usageLimits";
 
 import {
   BURNDOWN_BIAS_PRESETS,
-  buildBurndownSeriesFromPools,
+  buildBurndownTimelineFromPools,
+  createDefaultProfile,
   defaultBiasPresetForSeries,
-  interpolateBurndownValue,
+  evaluateCurveTarget,
+  generateWaypointsFromExponent,
+  interpolateCalendarValue,
   rankSeriesForNextTask,
   targetRemainingPercent,
 } from "./usageBurndown.logic";
 
-function makeWeeklyPool(input: {
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function makePool(input: {
   driver: "codex" | "claudeAgent" | "antigravity";
-  usedPercent: number;
-  elapsedDays: number;
   now: number;
-  windowId?: string;
-  windowLabel?: string;
+  windows: readonly {
+    readonly id: string;
+    readonly kind: "weekly" | "session";
+    readonly label: string;
+    readonly usedPercent: number;
+    readonly elapsedDays?: number;
+    readonly durationMins?: number;
+  }[];
 }): LimitPool {
-  const remainingMs = (7 - input.elapsedDays) * 24 * 60 * 60 * 1000;
-  const resetsAt = new Date(input.now + remainingMs).toISOString();
-  const remaining = Math.round(100 - input.usedPercent);
-  const paceRemaining = Math.round(((7 - input.elapsedDays) / 7) * 100);
-  const window = {
-    id: input.windowId ?? "weekly",
-    kind: "weekly" as const,
-    label: input.windowLabel ?? "Weekly",
-    usedPercent: input.usedPercent,
-    windowDurationMins: 7 * 24 * 60,
-    resetsAt,
-  };
+  const rawWindows = input.windows.map((w) => {
+    const durationMins = w.durationMins ?? (w.kind === "session" ? 300 : 7 * 24 * 60);
+    const durationMs = durationMins * 60 * 1000;
+    const elapsedMs = (w.elapsedDays ?? (w.kind === "session" ? 0.1 : 3.5)) * DAY_MS;
+    const remainingMs = Math.max(0, durationMs - elapsedMs);
+    return {
+      id: w.id,
+      kind: w.kind,
+      label: w.label,
+      usedPercent: w.usedPercent,
+      windowDurationMins: durationMins,
+      resetsAt: new Date(input.now + remainingMs).toISOString(),
+    };
+  });
+
   const account: LimitAccount = {
     key: `${input.driver}:acct`,
     driver: ProviderDriverKind.make(input.driver),
@@ -43,27 +55,34 @@ function makeWeeklyPool(input: {
     redeem: null,
     limits: {
       checkedAt: new Date(input.now).toISOString(),
-      windows: [window],
+      windows: rawWindows,
     },
   };
-  const member = { account, window, refillPercent: remaining };
+
+  const poolWindows: LimitPoolWindow[] = rawWindows.map((window) => {
+    const remaining = Math.round(100 - window.usedPercent);
+    const resetAt = Date.parse(window.resetsAt);
+    const durationMs = window.windowDurationMins * 60 * 1000;
+    const paceRemaining = Math.round(((resetAt - input.now) / durationMs) * 100);
+    const member = { account, window, refillPercent: remaining };
+    return {
+      id: window.id,
+      kind: window.kind,
+      label: window.label,
+      members: [member],
+      columns: [member],
+      remainingPercent: remaining,
+      usedPercent: window.usedPercent,
+      pace: null,
+      paceRemainingPercent: paceRemaining,
+      resets: [{ member, at: resetAt, restoresPercent: 100 }],
+    };
+  });
+
   return {
     driver: ProviderDriverKind.make(input.driver),
     accounts: [account],
-    windows: [
-      {
-        id: window.id,
-        kind: "weekly",
-        label: window.label,
-        members: [member],
-        columns: [member],
-        remainingPercent: remaining,
-        usedPercent: input.usedPercent,
-        pace: null,
-        paceRemainingPercent: paceRemaining,
-        resets: [{ member, at: input.now + remainingMs, restoresPercent: 100 }],
-      },
-    ],
+    windows: poolWindows,
   };
 }
 
@@ -81,60 +100,159 @@ describe("usageBurndown.logic", () => {
     );
   });
 
-  it("produces steeper early burn targets for Astra than Gemini than Claude at week midpoint", () => {
-    const astraMid = targetRemainingPercent(0.5, BURNDOWN_BIAS_PRESETS["front-loaded"].exponent);
-    const geminiMid = targetRemainingPercent(0.5, BURNDOWN_BIAS_PRESETS.balanced.exponent);
-    const claudeMid = targetRemainingPercent(0.5, BURNDOWN_BIAS_PRESETS.steady.exponent);
+  it("spans calendar timeline from earliest cycle start to latest reset across staggered models", () => {
+    const now = Date.parse("2026-12-13T12:00:00.000Z");
+    const claudePool = makePool({
+      driver: "claudeAgent",
+      now,
+      windows: [
+        { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 16, elapsedDays: 3.2 },
+        { id: "session", kind: "session", label: "5h", usedPercent: 28, elapsedDays: 0.1 },
+      ],
+    });
+    const codexPool = makePool({
+      driver: "codex",
+      now,
+      windows: [
+        { id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 5, elapsedDays: 0.5 },
+        { id: "primary", kind: "session", label: "5h", usedPercent: 10, elapsedDays: 0.05 },
+      ],
+    });
 
-    expect(claudeMid).toBeCloseTo(50, 5);
-    expect(geminiMid).toBeLessThan(claudeMid);
-    expect(geminiMid).toBeGreaterThan(35);
-    expect(astraMid).toBeLessThan(25);
+    const timeline = buildBurndownTimelineFromPools(
+      [claudePool, codexPool],
+      now,
+      [],
+      createDefaultProfile(),
+    );
+
+    expect(timeline.visibleSeries).toHaveLength(2);
+    // Earliest cycle started with Claude (3.2 days ago), latest ends with Codex (6.5 days from now).
+    expect(timeline.startAt).toBeCloseTo(now - 3.2 * DAY_MS, -3);
+    expect(timeline.endAt).toBeCloseTo(now + 6.5 * DAY_MS, -3);
+
+    const claude = timeline.visibleSeries.find(
+      (s) => s.driver === ProviderDriverKind.make("claudeAgent"),
+    );
+    expect(claude?.sessionWindow?.remainingPercent).toBe(72);
+    expect(interpolateCalendarValue(claude!.predictedPoints, claude!.cycleEndAt)).toBeCloseTo(
+      claude!.projectedRemainingAtReset,
+      1,
+    );
   });
 
-  it("prioritizes Astra over Gemini over Claude when all three have identical remaining quota mid-week", () => {
+  it("nests Claude Fable under Claude Weekly and default-hides Fable and Antigravity 3P", () => {
     const now = Date.parse("2026-12-13T12:00:00.000Z");
+    const claudePool = makePool({
+      driver: "claudeAgent",
+      now,
+      windows: [
+        { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 16, elapsedDays: 3.1 },
+        {
+          id: "weekly-fable",
+          kind: "weekly",
+          label: "Weekly · Fable",
+          usedPercent: 15,
+          elapsedDays: 3.1,
+        },
+      ],
+    });
+    const agPool = makePool({
+      driver: "antigravity",
+      now,
+      windows: [
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          label: "Gemini Models · Weekly",
+          usedPercent: 2,
+          elapsedDays: 0.5,
+        },
+        {
+          id: "3p-weekly",
+          kind: "weekly",
+          label: "Claude and GPT models · Weekly",
+          usedPercent: 0,
+          elapsedDays: 3.5,
+        },
+      ],
+    });
+
+    const timeline = buildBurndownTimelineFromPools(
+      [claudePool, agPool],
+      now,
+      [],
+      createDefaultProfile(),
+    );
+
+    expect(timeline.allSeries).toHaveLength(4);
+    expect(timeline.visibleSeries).toHaveLength(2);
+    expect(timeline.visibleSeries.map((s) => s.id)).toEqual([
+      "claudeAgent:weekly",
+      "antigravity:gemini-weekly",
+    ]);
+    const nested = timeline.subLimitsByParent.get("claudeAgent:weekly") ?? [];
+    expect(nested).toHaveLength(1);
+    expect(nested[0]?.id).toBe("claudeAgent:weekly-fable");
+    // Distinct color tints for same-provider pools.
+    const ag3p = timeline.allSeries.find((s) => s.id === "antigravity:3p-weekly");
+    const agGem = timeline.allSeries.find((s) => s.id === "antigravity:gemini-weekly");
+    expect(ag3p?.color).not.toBe(agGem?.color);
+  });
+
+  it("evaluates custom draggable waypoints and ranks Astra ahead of Gemini ahead of Claude mid-week", () => {
+    const now = Date.parse("2026-12-13T12:00:00.000Z");
+    const customCurve = {
+      exponent: 1.0,
+      density: 3 as const,
+      waypoints: [
+        { fraction: 0.25, remaining: 60 },
+        { fraction: 0.5, remaining: 30 },
+        { fraction: 0.75, remaining: 10 },
+      ],
+    };
+    expect(evaluateCurveTarget(0.5, customCurve)).toBeCloseTo(30, 5);
+    expect(evaluateCurveTarget(0.375, customCurve)).toBeCloseTo(45, 5);
+    expect(generateWaypointsFromExponent(2.4, 6)).toHaveLength(6);
+    expect(targetRemainingPercent(0.5, 2.4)).toBeLessThan(25);
+
     const pools = [
-      makeWeeklyPool({ driver: "claudeAgent", usedPercent: 45, elapsedDays: 3.5, now }),
-      makeWeeklyPool({ driver: "antigravity", usedPercent: 45, elapsedDays: 3.5, now }),
-      makeWeeklyPool({ driver: "codex", usedPercent: 45, elapsedDays: 3.5, now }),
+      makePool({
+        driver: "claudeAgent",
+        now,
+        windows: [
+          { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 45, elapsedDays: 3.5 },
+        ],
+      }),
+      makePool({
+        driver: "antigravity",
+        now,
+        windows: [
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini · Weekly",
+            usedPercent: 45,
+            elapsedDays: 3.5,
+          },
+        ],
+      }),
+      makePool({
+        driver: "codex",
+        now,
+        windows: [
+          { id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 45, elapsedDays: 3.5 },
+        ],
+      }),
     ];
 
-    const series = buildBurndownSeriesFromPools(pools, now, []);
-    const ranked = rankSeriesForNextTask(series);
-
+    const timeline = buildBurndownTimelineFromPools(pools, now, [], createDefaultProfile());
+    const ranked = rankSeriesForNextTask(timeline.visibleSeries);
     expect(ranked.map((item) => item.driver)).toEqual([
       ProviderDriverKind.make("codex"),
       ProviderDriverKind.make("antigravity"),
       ProviderDriverKind.make("claudeAgent"),
     ]);
-    expect(ranked[0]?.guidance).toBe("prioritize");
-    expect(ranked[2]?.guidance).toBe("on-target");
-  });
-
-  it("projects zero-crossing and reset headroom from current weekly pace", () => {
-    const now = Date.parse("2026-12-13T12:00:00.000Z");
-    const fastPool = makeWeeklyPool({
-      driver: "codex",
-      usedPercent: 70,
-      elapsedDays: 3.5,
-      now,
-    });
-    const slowPool = makeWeeklyPool({
-      driver: "claudeAgent",
-      usedPercent: 30,
-      elapsedDays: 3.5,
-      now,
-    });
-
-    const [fast, slow] = buildBurndownSeriesFromPools([fastPool, slowPool], now, []);
-    expect(fast?.burnPerDay).toBeCloseTo(20, 1);
-    expect(fast?.projectedRemainingAtReset).toBe(0);
-    expect(fast?.projectedZeroFraction).toBeCloseTo(0.5 + 30 / 140, 3);
-    expect(fast?.daysUntilZero).toBeCloseTo(1.5, 2);
-
-    expect(slow?.projectedRemainingAtReset).toBeCloseTo(40, 1);
-    expect(slow?.projectedZeroFraction).toBeNull();
-    expect(interpolateBurndownValue(slow!.predictedPoints, 1)).toBeCloseTo(40, 1);
+    expect(ranked[0]!.safeTodayPercent).toBeGreaterThan(ranked[2]!.safeTodayPercent);
   });
 });

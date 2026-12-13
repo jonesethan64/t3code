@@ -21415,95 +21415,91 @@
   "4948629c4540287a": "Middle ground leaning toward an even weekly spread.",
   "298bf9c09ef3f39c": "Even spread",
   "2d53bdecc3794afb": "Spread evenly across all 7 days when resets do not interfere.",
-  "a049c506e41b9003": "Use first",
-  "267ca703895664a9": "Ease off",
-  "df2646c676e2403c": "On target",
-  "f78845dc8e071bd0": "Reset (Day 7)",
-  "f1fffd52911b91a2": ["Day ", ["day"]],
-  "675e146abb5e7b38": "pred",
-  "c0b7f859cacd28af": "act",
-  "b35f3e01cce70c76": "Reset",
+  "b817a53ef335d9b6": "Forecast",
+  "77cac517bf77bdb2": "Observed",
   "0a95b9d66b96f31e": "Weekly usage burndown and predicted pace by provider",
   "8566079a9b29c819": "Remaining",
   "da1e883240d9007e": "Target now",
-  "bbaedb80103f5ba5": "Pace per day",
-  "782619ff27037a79": "Projected at reset",
+  "6e4b6964cb733598": "Safe today",
+  "89a7bbb7df767b8c": "Reset date",
+  "33a375d10166e2d0": "Reset curve to default",
+  "d2a7c45eaf7d9ac1": "Waypoint count",
+  "707988886e128a86": "Pacing profile",
+  "970b485c0df86bbd": "Profile name",
+  "e6b5cc42b75e1d6f": "Reset profile curves and visibility",
+  "308de70d6661ff66": "Delete profile",
   "2abccfe5c22461e0": "Hide targets",
   "14e8bbf0a2881030": "Show targets",
   "c4ca5ba3bd6676de": "Exhausted",
   "7fbac551743396be": ["0% in ", ["days"], "d"],
-  "b7d2b3e87fd73e81": [["remaining"], "% 남음"],
-  "078d9cec55f3164a": ["Pacing bias for ", ["label"]],
-  "3b1a9e7e89a93ebb": [
-    {
-      "i": 1,
-      "v": "v"
-    },
-    "% of week"
-  ],
-  "7aaa2e7b44018977": [
-    "(",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    "% vs bias)"
-  ],
+  "f931cb9b67ef7b3c": [["remaining"], "% at reset"],
+  "d89cef74abfd045c": ["Hide ", ["label"], " from chart"],
+  "6340e259047593be": ["Show ", ["label"], " on chart"],
+  "4ff388e6d0ea90c1": "Hide from chart & ranking",
+  "80e092032a6de736": "Show on chart & ranking",
+  "db046871e24073f1": "Today",
+  "cbb611e3800cffd8": "Front-load",
+  "bac719fc4a4985aa": "Waypoints",
+  "dc0ffdafd9168870": "3 pts",
+  "141b6b68064434b0": "Daily (6)",
+  "6ac6383f211175f3": "Drag any dot vertically to customize your target curve.",
   "1953d735c27c9d7f": "No weekly usage limit windows are available for the selected providers.",
   "02e54986748297f8": "Connect Codex, Claude Code, or Antigravity with weekly limits enabled to view predicted burndown and pacing bias.",
-  "e0cc45634ab9bed7": "Recommended Model Order",
-  "588d2c44061fe189": "Ranked by remaining headroom above each model's weekly pacing bias (Astra front-loaded, Gemini balanced, Claude even spread).",
-  "5522385b0a483987": "Reset bias defaults",
-  "d2eb3a09ed67b9ba": [
+  "2d6df2c6e75768cd": "Recommended Order",
+  "d50e08bc0592f31b": "Pace delta vs custom target",
+  "f256d224089a7086": "New profile",
+  "a196f41135a9fecc": "Top pick",
+  "52856a96ca5f60cf": [
+    "Safe today: ",
     {
-      "t": "strong",
       "i": 1,
-      "c": [
-        {
-          "i": 2,
-          "v": "v"
-        },
-        "%"
-      ]
-    },
-    " ",
-    "left · target ",
-    {
-      "i": 3,
       "v": "v"
     },
-    "% (",
+    "%"
+  ],
+  "d83a4a3f40f0e425": [
+    "Resets ",
     {
-      "i": 4,
+      "i": 1,
       "v": "v"
-    },
-    ")"
+    }
   ],
   "b088dc511205ee7f": "Weekly Burndown & Predicted Pace",
   "00501db0d04cf5b0": "Actual",
   "f325fb9bd2637371": "Predicted pace",
-  "76326c567e9a1ab2": "Biased target",
-  "e55ead206634f9b8": "Weekly Pace & Pacing Bias",
-  "2fcccfc967a742a5": "Model / Provider",
+  "3a72054d9ce33ac9": "Target curve",
+  "6f8cd1eba74179be": "Weekly Pace, 5h Limits & Custom Curves",
+  "3a26e564f78c24f0": "Model / Pool",
   "d6c6785efcb57d23": "Remaining",
-  "3652b85ee5a85e5a": "Weekly Pace",
-  "06bf3f052773ffd3": "Predicted at Reset",
-  "b67fe54440cec9df": "Resets In",
-  "5fc42e9063230813": "Pacing Bias",
-  "5aee1a43d25796cc": [
-    "(target ",
+  "d8257a5d49678a22": "5h Window",
+  "aad29ab7445b4a74": "Pace / Reset",
+  "d360a2cc86ecc13e": "Curve & Chart",
+  "6ec391e3966348db": "sub-limit",
+  "749428b8de607da5": "optional",
+  "40e3d26189049020": [
+    "5h: ",
     {
       "i": 1,
       "v": "v"
     },
-    "%)"
+    "% ·",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    }
   ],
-  "9faa50bdaddbe828": [
+  "5aeaeffc76f41e7f": [
     {
       "i": 1,
       "v": "v"
     },
-    "% / day"
+    "%/d ·",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    }
   ],
   "7c9ec5cf59c9dbda": "속도 초과: 기간이 지나는 것보다 빠르게 사용 중",
   "5c8b7faca2aff2b3": "기간에 맞는 속도",
@@ -21537,6 +21533,7 @@
   "d5f8adfb2413e4cc": [["label"], ": ", ["remaining"], "% 남음, 기간 ", ["timeLeft"], "% 남음"],
   "1ce8ed8a85af072d": [["used"], "% 사용 · 기간 ", ["timeLeft"], "% 남음"],
   "6977df3fb154ad9c": [["remaining"], "% 남음 · 기간 ", ["timeLeft"], "% 남음"],
+  "b7d2b3e87fd73e81": [["remaining"], "% 남음"],
   "8916271b7399914a": [["resetsAt"], " 초기화 · ", ["resetsIn"]],
   "655e5ff47f47156c": [["resetsAt"], " 초기화"],
   "c517732cc9303a51": "사용 중…",
