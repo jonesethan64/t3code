@@ -1,4 +1,4 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   EnvironmentId,
@@ -17,9 +17,11 @@ import {
   PlusIcon,
   RefreshCwIcon,
   SaveIcon,
+  SendIcon,
 } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { newMessageId, newThreadId } from "../../lib/utils";
 import { useQuietThreadShell } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
@@ -86,6 +88,7 @@ export function RoadmapPmPane({
     useState<Readonly<Record<string, StoredPmThreadRef>>>(readPmThreadMap);
   const [pmModels, setPmModels] =
     useState<Readonly<Record<string, RoadmapModelKey>>>(readPmModelMap);
+  const [initialDraft, setInitialDraft] = useState("");
   const [sending, setSending] = useState(false);
 
   const isPortfolio = activeProject === null;
@@ -213,13 +216,31 @@ export function RoadmapPmPane({
     }
   };
 
+  const stagePmPrompt = (instruction: string) => {
+    const trimmed = instruction.trim();
+    if (!trimmed) return;
+    if (threadExists && scopedRef !== null) {
+      const store = useComposerDraftStore.getState();
+      const existing = (store.draftsByThreadKey[scopedThreadKey(scopedRef)]?.prompt ?? "").trim();
+      const nextText = existing
+        ? `${existing}\n\n${trimmed}`
+        : `${buildPmLiveTelemetryHeader({ paceSummary, pcStatus })}\n\n${trimmed}\n`;
+      store.setPrompt(scopedRef, nextText);
+      return;
+    }
+    setInitialDraft((prev) => {
+      const existing = prev.trim();
+      return existing ? `${existing}\n\n${trimmed}` : trimmed;
+    });
+  };
+
   const dispatchPendingPrompt = useEffectEvent((prompt: string) => {
     void Promise.resolve().then(() => {
       onClearPendingPrompt();
-      void sendToPm(prompt);
+      stagePmPrompt(prompt);
     });
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- dispatches a queued task question into the embedded PM thread once
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- stages a queued task question into the PM draft composer without auto-sending
   useEffect(() => {
     if (!pendingPrompt) return;
     dispatchPendingPrompt(pendingPrompt);
@@ -227,7 +248,7 @@ export function RoadmapPmPane({
 
   const handleQuickAction = (action: PmQuickAction) => {
     const label = isPortfolio ? "all 3 projects" : (hostProject?.title ?? "this project");
-    void sendToPm(quickActionInstruction(action, label));
+    stagePmPrompt(quickActionInstruction(action, label));
   };
 
   const openInMainView = () => {
@@ -390,32 +411,67 @@ export function RoadmapPmPane({
           </BackgroundThreadContext>
         </div>
       ) : (
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-          <BotIcon className="size-8 text-muted-foreground/60" />
-          <div className="space-y-1">
-            <p className="text-xs font-medium text-foreground">
-              {isPortfolio ? (
-                <T>Start your Portfolio PM &amp; Audit Agent</T>
-              ) : (
-                gt`Start ${{ project: activeProject.title }} PM & Audit Agent`
-              )}
-            </p>
-            <p className="max-w-xs text-3xs text-muted-foreground">
-              <T>
-                Audits git logs and threads, updates ROADMAP.json directly, splits goals into
-                parallel worktree tasks, and can launch worker threads on command.
-              </T>
-            </p>
+        <div className="flex flex-1 flex-col justify-between gap-3 p-4">
+          <div className="flex flex-1 flex-col items-center justify-center gap-2.5 text-center">
+            <BotIcon className="size-8 text-muted-foreground/60" />
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-foreground">
+                {isPortfolio ? (
+                  <T>Start your Portfolio PM &amp; Audit Agent</T>
+                ) : (
+                  gt`Start ${{ project: activeProject.title }} PM & Audit Agent`
+                )}
+              </p>
+              <p className="max-w-xs text-3xs text-muted-foreground">
+                <T>
+                  Click a quick action above to pre-fill the prompt below, add any extra notes, and
+                  send in one turn.
+                </T>
+              </p>
+            </div>
           </div>
-          <Button
-            size="xs"
-            variant="default"
-            disabled={sending || hostProject === null}
-            onClick={() => handleQuickAction("audit")}
+
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              const text = initialDraft.trim();
+              if (!text) return;
+              setInitialDraft("");
+              void sendToPm(text);
+            }}
+            className="space-y-2 rounded-xl border border-border bg-background/60 p-2.5"
           >
-            <ClipboardCheckIcon className="size-3.5" />
-            <T>Start &amp; run initial audit</T>
-          </Button>
+            <textarea
+              rows={4}
+              value={initialDraft}
+              onChange={(event) => setInitialDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                  event.preventDefault();
+                  const text = initialDraft.trim();
+                  if (!text || sending || hostProject === null) return;
+                  setInitialDraft("");
+                  void sendToPm(text);
+                }
+              }}
+              placeholder={gt`Pick a quick action above or type instructions for the PM Agent...`}
+              className="w-full resize-none bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-4xs text-muted-foreground">
+                <T>Ctrl+Enter to send</T>
+              </span>
+              <Button
+                type="submit"
+                size="xs"
+                variant="default"
+                disabled={sending || hostProject === null || !initialDraft.trim()}
+              >
+                <SendIcon className="size-3" />
+                <T>Start PM thread</T>
+              </Button>
+            </div>
+          </form>
         </div>
       )}
     </aside>
