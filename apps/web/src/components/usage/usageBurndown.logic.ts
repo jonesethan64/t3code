@@ -94,7 +94,7 @@ const DAYS_PER_WEEK = 7;
 export function createDefaultProfile(): BurndownProfile {
   return {
     id: DEFAULT_PROFILE_ID,
-    name: "Solo Dev Default",
+    name: "Default",
     builtIn: true,
     curves: {},
     visibility: {},
@@ -174,10 +174,11 @@ export function readBurndownProfilesState(): BurndownProfilesState {
           if (typeof v === "boolean") visibility[k] = v;
         }
       }
+      const isDefault = p.id === DEFAULT_PROFILE_ID;
       profiles.push({
         id: p.id,
-        name: p.name.trim(),
-        builtIn: p.id === DEFAULT_PROFILE_ID || p.builtIn === true,
+        name: isDefault && p.name.trim() === "Solo Dev Default" ? "Default" : p.name.trim(),
+        builtIn: isDefault || p.builtIn === true,
         curves,
         visibility,
       });
@@ -223,7 +224,7 @@ export function defaultBiasPresetForSeries(
   return "steady";
 }
 
-export function defaultCurveForSeries(
+function defaultCurveForSeries(
   driver: ServerProvider["driver"],
   windowId?: string,
   windowLabel?: string,
@@ -249,6 +250,23 @@ export function generateWaypointsFromExponent(
     });
   }
   return waypoints;
+}
+
+/** Update waypoint at `index`; when `autoAdjust` is true, keep remaining % non-increasing. */
+export function updateBurndownWaypoint(
+  waypoints: readonly BurndownWaypoint[],
+  index: number,
+  nextRemaining: number,
+  autoAdjust = true,
+): readonly BurndownWaypoint[] {
+  const clamped = Math.max(0, Math.min(100, nextRemaining));
+  return waypoints.map((wp, idx) => {
+    if (idx === index) return { ...wp, remaining: clamped };
+    if (!autoAdjust) return wp;
+    if (idx > index && wp.remaining > clamped) return { ...wp, remaining: clamped };
+    if (idx < index && wp.remaining < clamped) return { ...wp, remaining: clamped };
+    return wp;
+  });
 }
 
 export function targetRemainingPercent(fraction: number, exponent: number): number {

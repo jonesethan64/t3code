@@ -24,13 +24,13 @@ import {
   BURNDOWN_BIAS_ORDER,
   BURNDOWN_BIAS_PRESETS,
   buildBurndownTimeline,
-  defaultCurveForSeries,
   evaluateCurveTarget,
   generateWaypointsFromExponent,
   interpolateCalendarValue,
   rankSeriesForNextTask,
   readBurndownProfilesState,
   saveBurndownProfilesState,
+  updateBurndownWaypoint,
   type BurndownProfile,
   type BurndownProfilesState,
   type BurndownSeries,
@@ -110,11 +110,16 @@ function formatTooltipCalendarDate(timestamp: number, locale: string): string {
   }).format(new Date(timestamp));
 }
 
-function buildCalendarAxisTicks(startAt: number, endAt: number, count = 6): readonly number[] {
+function buildCalendarAxisTicks(startAt: number, endAt: number): readonly number[] {
   const ticks: number[] = [];
-  const span = Math.max(1, endAt - startAt);
-  for (let index = 0; index <= count; index += 1) {
-    ticks.push(startAt + (span * index) / count);
+  const cursor = new Date(startAt);
+  cursor.setHours(0, 0, 0, 0);
+  if (cursor.getTime() < startAt) {
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  while (cursor.getTime() <= endAt) {
+    ticks.push(cursor.getTime());
+    cursor.setDate(cursor.getDate() + 1);
   }
   return ticks;
 }
@@ -204,7 +209,13 @@ function BurndownCalendarChart({
   const { startAt, endAt, now } = timeline;
   const nowPercent = timestampToPercent(now, startAt, endAt);
   const nowX = timestampToX(now, startAt, endAt);
-  const axisTicks = buildCalendarAxisTicks(startAt, endAt, 6);
+  const axisTicks = buildCalendarAxisTicks(startAt, endAt);
+  const resetBadges = series
+    .map((item) => ({
+      item,
+      resetPercent: timestampToPercent(item.cycleEndAt, startAt, endAt),
+    }))
+    .toSorted((a, b) => a.resetPercent - b.resetPercent);
 
   const positionTooltip = () => {
     const plot = plotRef.current;
@@ -421,23 +432,25 @@ function BurndownCalendarChart({
             />
           ))}
 
-          {/* Per-model reset date markers along bottom edge */}
-          {series.map((item) => {
-            const resetPercent = timestampToPercent(item.cycleEndAt, startAt, endAt);
+          {/* Per-model reset provider markers along bottom edge (staggered if close) */}
+          {resetBadges.map(({ item, resetPercent }, index) => {
+            const prev = index > 0 ? resetBadges[index - 1] : undefined;
+            const stagger = prev !== undefined && Math.abs(resetPercent - prev.resetPercent) < 9;
             return (
               <span
                 key={`${item.id}:reset-badge`}
                 aria-hidden
                 className={cn(
-                  "pointer-events-none absolute bottom-1 -translate-x-1/2 rounded border border-border/60 bg-background/90 px-1 py-0.5 text-3xs leading-none tabular-nums transition-opacity",
+                  "pointer-events-none absolute -translate-x-1/2 whitespace-nowrap rounded border border-border/60 bg-background/90 px-1.5 py-0.5 text-3xs leading-none transition-opacity",
+                  stagger ? "bottom-6" : "bottom-1",
                   isDimmed(item.id) && "opacity-20",
                 )}
                 style={{
-                  left: `clamp(28px, ${resetPercent}%, calc(100% - 28px))`,
+                  left: `clamp(32px, ${resetPercent}%, calc(100% - 32px))`,
                   color: item.color,
                 }}
               >
-                {formatShortCalendarDate(item.cycleEndAt, locale)}
+                {item.shortLabel}
               </span>
             );
           })}
@@ -454,14 +467,23 @@ function BurndownCalendarChart({
         </div>
       </div>
 
-      {/* Calendar X-axis ticks */}
+      {/* Every calendar day on the X-axis, positioned proportionally */}
       <div
         aria-hidden
-        className="flex justify-between pl-12 text-3xs text-muted-foreground uppercase tabular-nums"
+        className="relative ml-12 h-4 text-3xs text-muted-foreground uppercase tabular-nums"
       >
-        {axisTicks.map((ts) => (
-          <span key={ts}>{formatShortCalendarDate(ts, locale)}</span>
-        ))}
+        {axisTicks.map((ts) => {
+          const leftPercent = timestampToPercent(ts, startAt, endAt);
+          return (
+            <span
+              key={ts}
+              className="absolute top-0 -translate-x-1/2 whitespace-nowrap"
+              style={{ left: `clamp(18px, ${leftPercent}%, calc(100% - 18px))` }}
+            >
+              {formatShortCalendarDate(ts, locale)}
+            </span>
+          );
+        })}
       </div>
 
       <div className="sr-only">
@@ -506,6 +528,7 @@ function InteractiveCurveEditor({
   const m = useMessages();
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
+  const [autoAdjust, setAutoAdjust] = useState(true);
 
   const waypoints: readonly BurndownWaypoint[] =
     series.curve.waypoints ??
@@ -534,9 +557,7 @@ function InteractiveCurveEditor({
     if (rect.height === 0) return;
     const svgY = ((clientY - rect.top) / rect.height) * EDITOR_HEIGHT;
     const pct = Math.max(0, Math.min(100, Math.round((1 - (svgY - EDITOR_PAD_Y) / plotH) * 100)));
-    const nextWaypoints = waypoints.map((wp, idx) =>
-      idx === index ? { ...wp, remaining: pct } : wp,
-    );
+    const nextWaypoints = updateBurndownWaypoint(waypoints, index, pct, autoAdjust);
     onChange({
       ...series.curve,
       waypoints: nextWaypoints,
@@ -633,6 +654,14 @@ function InteractiveCurveEditor({
               <T>Daily (6)</T>
             </Toggle>
           </ToggleGroup>
+          <Button
+            size="xs"
+            variant={autoAdjust ? "secondary" : "ghost"}
+            onClick={() => setAutoAdjust((prev) => !prev)}
+            title={gt`Automatically pull down later points or push up earlier points so the burndown curve never rises`}
+          >
+            {autoAdjust ? <T>Auto-adjust: On</T> : <T>Auto-adjust: Off</T>}
+          </Button>
         </div>
         <p className="text-3xs text-muted-foreground">
           <T>Drag any dot vertically to customize your target curve.</T>
@@ -734,6 +763,7 @@ export function UsageBurndownSection({
 }) {
   const gt = useGT();
   const locale = useLocale();
+  const m = useMessages();
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
 
   const [profilesState, setProfilesState] =
@@ -1160,12 +1190,14 @@ export function UsageBurndownSection({
                         ? gt`Exhausted`
                         : gt`0% in ${{ days: row.daysUntilZero.toFixed(1) }}d`
                       : gt`${{ remaining: Math.round(row.projectedRemainingAtReset) }}% at reset`;
-                  const isCustom =
-                    row.curve.waypoints !== undefined ||
-                    Math.abs(
-                      row.curve.exponent -
-                        defaultCurveForSeries(row.driver, row.id, row.windowLabel).exponent,
-                    ) > 0.05;
+                  const matchedPreset =
+                    row.curve.waypoints === undefined
+                      ? BURNDOWN_BIAS_ORDER.find(
+                          (preset) =>
+                            Math.abs(row.curve.exponent - BURNDOWN_BIAS_PRESETS[preset].exponent) <
+                            0.05,
+                        )
+                      : undefined;
                   return (
                     <Fragment key={row.id}>
                       <tr className={cn("hover:bg-muted/30", !row.visible && "opacity-60")}>
@@ -1238,7 +1270,35 @@ export function UsageBurndownSection({
                         </td>
 
                         <td className="px-3 py-2.5 text-right">
-                          <div className="inline-flex items-center gap-1.5">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            <ToggleGroup
+                              aria-label={gt`Curve type for ${{ label: row.label }}`}
+                              variant="segmented"
+                              value={matchedPreset ? [matchedPreset] : []}
+                              onValueChange={(next) => {
+                                const preset = next[0];
+                                if (
+                                  preset === "front-loaded" ||
+                                  preset === "balanced" ||
+                                  preset === "steady"
+                                ) {
+                                  setSeriesCurve(row.id, {
+                                    exponent: BURNDOWN_BIAS_PRESETS[preset].exponent,
+                                    density: row.curve.density,
+                                  });
+                                }
+                              }}
+                            >
+                              {BURNDOWN_BIAS_ORDER.map((preset) => (
+                                <Toggle
+                                  key={preset}
+                                  value={preset}
+                                  title={m(BURNDOWN_BIAS_PRESETS[preset].description)}
+                                >
+                                  {m(BURNDOWN_BIAS_PRESETS[preset].shortLabel)}
+                                </Toggle>
+                              ))}
+                            </ToggleGroup>
                             <Button
                               size="xs"
                               variant={isEditing ? "secondary" : "outline"}
@@ -1247,7 +1307,7 @@ export function UsageBurndownSection({
                               }
                             >
                               <SlidersHorizontalIcon className="size-3" />
-                              {isCustom ? <T>Custom</T> : `${row.curve.exponent.toFixed(2)}x`}
+                              {matchedPreset === undefined ? <T>Custom</T> : <T>Advanced</T>}
                             </Button>
                             <Button
                               size="icon-xs"

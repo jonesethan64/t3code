@@ -12,6 +12,7 @@ import {
   interpolateCalendarValue,
   rankSeriesForNextTask,
   targetRemainingPercent,
+  updateBurndownWaypoint,
 } from "./usageBurndown.logic";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -254,5 +255,24 @@ describe("usageBurndown.logic", () => {
       ProviderDriverKind.make("claudeAgent"),
     ]);
     expect(ranked[0]!.safeTodayPercent).toBeGreaterThan(ranked[2]!.safeTodayPercent);
+  });
+
+  it("enforces monotonic non-increasing waypoints when autoAdjust is enabled", () => {
+    const start = [
+      { fraction: 0.25, remaining: 75 },
+      { fraction: 0.5, remaining: 50 },
+      { fraction: 0.75, remaining: 25 },
+    ];
+    // Pulling Day 1 down to 20% must pull down future points (50%, 25%) to 20%.
+    const pulledDown = updateBurndownWaypoint(start, 0, 20, true);
+    expect(pulledDown.map((wp) => wp.remaining)).toEqual([20, 20, 20]);
+
+    // Pushing Day 3 up to 60% must push up earlier point (50%) to 60% while keeping 75%.
+    const pushedUp = updateBurndownWaypoint(start, 2, 60, true);
+    expect(pushedUp.map((wp) => wp.remaining)).toEqual([75, 60, 60]);
+
+    // When autoAdjust is disabled, other points stay untouched.
+    const free = updateBurndownWaypoint(start, 0, 20, false);
+    expect(free.map((wp) => wp.remaining)).toEqual([20, 50, 25]);
   });
 });
