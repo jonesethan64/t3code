@@ -50,7 +50,11 @@ export const PREVIEW_AUTOMATION_SERVER_OPERATIONS = [
   "drag",
   "recordingCheckpoint",
 ] as const;
-export const PreviewAutomationOperation = Schema.Literals(PREVIEW_AUTOMATION_SERVER_OPERATIONS);
+/** `handoff` is only for a browser of the user's own, where there is a person to hand the tab to. */
+export const PreviewAutomationOperation = Schema.Literals([
+  ...PREVIEW_AUTOMATION_SERVER_OPERATIONS,
+  "handoff",
+]);
 export type PreviewAutomationOperation = typeof PreviewAutomationOperation.Type;
 
 const PreviewAutomationTabTargetFields = {
@@ -435,6 +439,12 @@ export const PreviewAutomationScrollInput = Schema.Struct({
 );
 export type PreviewAutomationScrollInput = typeof PreviewAutomationScrollInput.Type;
 
+export const PreviewAutomationHandoffInput = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  reason: TrimmedNonEmptyString.check(Schema.isMaxLength(400)),
+});
+export type PreviewAutomationHandoffInput = typeof PreviewAutomationHandoffInput.Type;
+
 /** Strict input for each `preview_act` action. */
 export const PreviewAutomationActInputs = {
   click: PreviewAutomationClickInput,
@@ -445,6 +455,7 @@ export const PreviewAutomationActInputs = {
   upload: PreviewAutomationUploadInput,
   press: PreviewAutomationPressInput,
   scroll: PreviewAutomationScrollInput,
+  handoff: PreviewAutomationHandoffInput,
 } as const;
 export type PreviewAutomationAction = keyof typeof PreviewAutomationActInputs;
 
@@ -457,6 +468,7 @@ export const PreviewAutomationBatchStepAction = Schema.Literals([
   "upload",
   "press",
   "scroll",
+  "handoff",
   "navigate",
   "waitFor",
   "evaluate",
@@ -481,6 +493,7 @@ export const PreviewAutomationActBatchStep = Schema.Struct({
   modifiers: PreviewAutomationPressInput.fields.modifiers,
   deltaX: Schema.optional(Schema.Finite),
   deltaY: Schema.optional(Schema.Finite),
+  reason: Schema.optional(Schema.String),
   url: Schema.optional(BoundedUrl),
   readiness: Schema.optional(Schema.Literals(["load", "domContentLoaded", "none"])),
   urlIncludes: Schema.optional(TrimmedNonEmptyString),
@@ -493,7 +506,17 @@ export type PreviewAutomationActBatchStep = typeof PreviewAutomationActBatchStep
 /** One flat shape for a single action or a multi-step batch on the chosen tab. */
 export const PreviewAutomationActInput = Schema.Struct({
   action: Schema.optional(
-    Schema.Literals(["click", "type", "hover", "select", "drag", "upload", "press", "scroll"]),
+    Schema.Literals([
+      "click",
+      "type",
+      "hover",
+      "select",
+      "drag",
+      "upload",
+      "press",
+      "scroll",
+      "handoff",
+    ]),
   ),
   actions: Schema.optional(
     Schema.Array(PreviewAutomationActBatchStep).check(
@@ -518,6 +541,7 @@ export const PreviewAutomationActInput = Schema.Struct({
   modifiers: PreviewAutomationPressInput.fields.modifiers,
   deltaX: Schema.optional(Schema.Finite),
   deltaY: Schema.optional(Schema.Finite),
+  reason: Schema.optional(Schema.String),
   timeoutMs: Schema.optional(Schema.Int),
   snapshot: Schema.optional(Schema.Boolean),
   close: Schema.optional(

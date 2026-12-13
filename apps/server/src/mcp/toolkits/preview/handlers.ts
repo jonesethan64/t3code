@@ -275,6 +275,11 @@ const navigate = Effect.fnUntraced(function* (input: PreviewAutomationNavigateIn
   );
 });
 
+// How long one call waits for the user. An agent whose call ends first calls again.
+const HANDOFF_WAIT_MS = 120_000;
+const HANDOFF_PENDING =
+  "The user has not handed the tab back yet. Repeat the handoff to keep waiting.";
+
 const invalidAction = (cause: Schema.SchemaError) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message: cause.message });
 
@@ -295,6 +300,18 @@ const invokeAction = Effect.fnUntraced(function* (
     });
   }
   const decoded = yield* decodeActInput[action](input).pipe(Effect.mapError(invalidAction));
+  if (action === "handoff") {
+    const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+    const host = yield* resolvePreviewHost(scope, { tabId: decoded.tabId });
+    if (host.kind !== "external") {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message:
+          "handoff hands a tab to the person at the user's own browser. T3's built-in preview has no one there: ask the user in chat instead.",
+      });
+    }
+    return yield* invokeTargeted<Record<string, unknown>>(action, decoded, HANDOFF_WAIT_MS, host);
+  }
   return yield* invokeTargeted<Record<string, unknown>>(
     action,
     decoded,
@@ -333,6 +350,14 @@ const runBatchStep = Effect.fnUntraced(function* (
         const selectedValues = result.selected ?? result.selectedValues;
         if (selectedValues !== undefined)
           return { toolIcon, entry: { index, action, selectedValues } };
+      }
+      if (action === "handoff") {
+        const { toolIcon: _toolIcon, ...handoff } = result;
+        return {
+          toolIcon,
+          entry: { index, action, ...handoff },
+          waiting: handoff.resumed !== true,
+        };
       }
       return { toolIcon };
     }
@@ -562,6 +587,15 @@ const handlers = {
         const value = outcome.success;
         toolIcon = value.toolIcon ?? toolIcon;
         if ("entry" in value) results.push(value.entry);
+        if ("waiting" in value && value.waiting) {
+          return {
+            ok: false,
+            ...progress(index),
+            failedIndex: index,
+            failedAction: step.action,
+            error: HANDOFF_PENDING,
+          };
+        }
       }
       return {
         ok: true,

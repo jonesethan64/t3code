@@ -180,9 +180,20 @@ export const PreviewSnapshotTool = safeBrowserTool(
 const PreviewActTool = browserTool(
   Tool.make("preview_act", {
     description:
-      "Pass action or actions (sequential, stop on error). Use locator='aria-ref=<ref>' from the latest snapshot or x,y. Click 1-3 times. Type literal text (clear replaces). Select native values by value or label, click custom options. Drag source to target. Upload absolute paths to a file input or pending picker ([] cancels). Press key with modifiers after focusing. Scroll by deltaX/Y (right/down), optionally within locator.",
+      "Pass action or actions (sequential, stop on error). Use locator='aria-ref=<ref>' from the latest snapshot or x,y. Click 1-3 times. Type literal text (clear replaces). Select native values by value or label, click custom options. Drag source to target. Upload absolute paths to a file input or pending picker ([] cancels). Press key with modifiers after focusing. Scroll by deltaX/Y (right/down), optionally within locator. Only on an `ext:` tab in the user's own browser, `handoff` with a `reason` waits while they sign in, solve a CAPTCHA or pay.",
     parameters: PreviewAutomationActInput,
     success: Schema.Union([
+      Schema.Struct({
+        ...presentationFields,
+        /** False when the wait ended first: the user still has the tab. */
+        resumed: Schema.Boolean,
+        message: Schema.optional(Schema.String),
+        tabId: Schema.optional(Schema.String),
+        url: Schema.optional(Schema.NullOr(Schema.String)),
+        title: Schema.optional(Schema.NullOr(Schema.String)),
+        snapshot: Schema.optional(PreviewAutomationCompactSnapshot),
+        closed: Schema.optional(Schema.Boolean),
+      }),
       Schema.Struct({
         ...PreviewAutomationActBatchResult.fields,
         ...presentationFields,
