@@ -46,6 +46,7 @@ import {
   ROADMAP_MODEL_ORDER,
   buildPmLiveTelemetryHeader,
   buildPmRolePrompt,
+  isRoadmapModelKey,
   modelOptionsForEffort,
   quickActionInstruction,
   readPmEffortMap,
@@ -325,12 +326,7 @@ export function RoadmapPmPane({
           <Select
             value={selectedPmModel}
             onValueChange={(value) => {
-              if (
-                value === "astra" ||
-                value === "gemini" ||
-                value === "claude-opus" ||
-                value === "claude-sonnet"
-              ) {
+              if (isRoadmapModelKey(value)) {
                 setSelectedPmModel(value);
               }
             }}

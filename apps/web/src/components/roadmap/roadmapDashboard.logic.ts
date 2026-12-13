@@ -1,4 +1,8 @@
 /* oxlint-disable t3code/no-untranslated-copy -- model names and agent prompt text are protocol/prompt strings written to ROADMAP.json or sent to AI agents */
+import {
+  threadFollowsConnection,
+  type EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/models";
 import type { ProviderDriverKind } from "@t3tools/contracts";
 import { msg } from "gt-react";
 
@@ -18,7 +22,7 @@ export const ROADMAP_FILE_PATH = "ROADMAP.json";
 export const PORTFOLIO_PM_SCOPE = "portfolio";
 
 export type RoadmapTaskStatus = "todo" | "in-progress" | "done";
-export type RoadmapModelKey = "astra" | "gemini" | "claude-opus" | "claude-sonnet";
+export type RoadmapModelKey = "astra" | "gemini" | "claude-fable" | "claude-opus" | "claude-sonnet";
 export type RoadmapEffortLevel = "low" | "medium" | "high" | "xhigh";
 
 export const ROADMAP_EFFORT_ORDER: readonly RoadmapEffortLevel[] = [
@@ -73,6 +77,18 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     effortOptionId: "thought_level",
     defaultEffort: "medium",
   },
+  "claude-fable": {
+    key: "claude-fable",
+    label: msg("Claude Fable 5.2"),
+    shortLabel: msg("Fable 5.2"),
+    plainLabel: "Claude Fable 5.2",
+    instanceId: "claudeAgent",
+    model: "claude-fable-5-2",
+    driverKind: PROVIDER_PRESENTATION.claude.driverKind,
+    color: PROVIDER_PRESENTATION.claude.color,
+    effortOptionId: "effort",
+    defaultEffort: "high",
+  },
   "claude-opus": {
     key: "claude-opus",
     label: msg("Claude Opus 5.5"),
@@ -117,6 +133,7 @@ function suggestedEffortForQuota(quotaPercent: number): RoadmapEffortLevel {
 export const ROADMAP_MODEL_ORDER: readonly RoadmapModelKey[] = [
   "astra",
   "gemini",
+  "claude-fable",
   "claude-opus",
   "claude-sonnet",
 ];
@@ -213,9 +230,13 @@ export function savePmModelMap(map: Readonly<Record<string, RoadmapModelKey>>): 
   }
 }
 
-function isRoadmapModelKey(value: unknown): value is RoadmapModelKey {
+export function isRoadmapModelKey(value: unknown): value is RoadmapModelKey {
   return (
-    value === "astra" || value === "gemini" || value === "claude-opus" || value === "claude-sonnet"
+    value === "astra" ||
+    value === "gemini" ||
+    value === "claude-fable" ||
+    value === "claude-opus" ||
+    value === "claude-sonnet"
   );
 }
 
@@ -439,8 +460,15 @@ export function countDocumentTasks(doc: ProjectRoadmapDocument): {
   return { total, todo, inProgress, done };
 }
 
-export function buildTaskKickoffPrompt(task: RoadmapTask, milestoneTitle?: string): string {
+export function buildTaskKickoffPrompt(
+  task: RoadmapTask,
+  milestoneTitle?: string,
+  workspaceRoot?: string,
+): string {
   const verifier = ROADMAP_MODELS[task.verifier];
+  const roadmapPath = workspaceRoot
+    ? `${workspaceRoot.replace(/[\\/]+$/, "")}${workspaceRoot.includes("\\") ? "\\" : "/"}${ROADMAP_FILE_PATH}`
+    : ROADMAP_FILE_PATH;
   const lines = [
     `Task ${task.id}: ${task.title}`,
     ...(milestoneTitle ? [`Milestone: ${milestoneTitle}`] : []),
@@ -456,9 +484,98 @@ export function buildTaskKickoffPrompt(task: RoadmapTask, milestoneTitle?: strin
     "2. Keep any new or refactored runtime files <= 800 LOC.",
     "3. Run the repo's saved T3 Project Scripts (build, suites, and visual smoke where applicable) and inspect fresh screenshots for visual changes.",
     `4. Before finishing, run a read-only cross-provider verification pass via delegate_task using ${verifier.plainLabel} (${verifier.instanceId} / ${verifier.model}).`,
-    "5. When finished, update this task's status to 'done' in ROADMAP.json.",
+    `5. When finished, update task ${task.id}'s status to "done" in the main checkout's ROADMAP.json (${roadmapPath}) so the Roadmap dashboard frees its PC resource budget immediately (even if you are working in a git worktree).`,
   ];
   return lines.join("\n");
+}
+
+export type RoadmapLinkedThreadState = Pick<
+  EnvironmentThreadShell,
+  | "id"
+  | "archivedAt"
+  | "settledAt"
+  | "settledOverride"
+  | "latestRun"
+  | "runtime"
+  | "pendingBackgroundTasks"
+  | "remoteWorking"
+  | "runningSubagentCount"
+  | "hasPendingApprovals"
+  | "hasPendingUserInput"
+>;
+
+/**
+ * Returns a stable completion token when a linked worker thread has finished
+ * (settled, archived, or completed its latest run with no active work/prompts),
+ * or null while the thread is still draft/running/waiting/failed.
+ */
+export function getLinkedThreadCompletionToken(
+  thread: RoadmapLinkedThreadState | null | undefined,
+): string | null {
+  if (!thread) return null;
+  if (thread.archivedAt !== null) {
+    return `archived:${thread.archivedAt}`;
+  }
+  if (thread.settledAt !== null && thread.settledOverride !== "active") {
+    return `settled:${thread.settledAt}`;
+  }
+  if (
+    thread.latestRun !== null &&
+    thread.latestRun.status === "completed" &&
+    !threadFollowsConnection(thread) &&
+    thread.remoteWorking !== true &&
+    (thread.runningSubagentCount ?? 0) === 0 &&
+    !thread.hasPendingApprovals &&
+    !thread.hasPendingUserInput
+  ) {
+    return `run:${thread.latestRun.runId}`;
+  }
+  return null;
+}
+
+export interface ReconcileFinishedTasksResult {
+  readonly nextDoc: ProjectRoadmapDocument;
+  readonly completedTasks: readonly {
+    readonly taskId: string;
+    readonly taskTitle: string;
+    readonly token: string;
+  }[];
+}
+
+export function reconcileFinishedRoadmapTasks(input: {
+  readonly doc: ProjectRoadmapDocument;
+  readonly threadsById: ReadonlyMap<string, RoadmapLinkedThreadState>;
+  readonly acknowledgedTokens: ReadonlyMap<string, string>;
+  readonly projectKey: string;
+}): ReconcileFinishedTasksResult {
+  const completedTasks: {
+    readonly taskId: string;
+    readonly taskTitle: string;
+    readonly token: string;
+  }[] = [];
+
+  let changed = false;
+  const nextMilestones = input.doc.milestones.map((milestone) => {
+    let milestoneChanged = false;
+    const nextTasks = milestone.tasks.map((task) => {
+      if (task.status !== "in-progress" || !task.linkedThreadId) return task;
+      const thread = input.threadsById.get(task.linkedThreadId);
+      const token = getLinkedThreadCompletionToken(thread);
+      if (!token) return task;
+      const ackKey = `${input.projectKey}:${task.id}`;
+      if (input.acknowledgedTokens.get(ackKey) === token) return task;
+      milestoneChanged = true;
+      changed = true;
+      completedTasks.push({ taskId: task.id, taskTitle: task.title, token });
+      return { ...task, status: "done" as const };
+    });
+    return milestoneChanged ? { ...milestone, tasks: nextTasks } : milestone;
+  });
+
+  return {
+    nextDoc: changed ? { ...input.doc, milestones: nextMilestones } : input.doc,
+    completedTasks,
+  };
 }
 
 export type PmQuickAction = "audit" | "split-goal" | "plan-today" | "save-memory";
@@ -526,13 +643,13 @@ export function buildPmRolePrompt(input: {
       : `You are the dedicated Project Manager & Audit Agent for ${input.projectName}.`,
     "",
     "Your responsibilities:",
-    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-opus','claude-sonnet'], effort in ['low','medium','high','xhigh'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, status in ['todo','in-progress','done']).",
+    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-fable','claude-opus','claude-sonnet'], effort in ['low','medium','high','xhigh'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, status in ['todo','in-progress','done']).",
     "2. Keep PM memory externalized and lean: store standing decisions, rejected ideas, and current focus in ROADMAP.json's pmMemory[] array (max 12 concise bullets, overwrite rather than append) and record lastAuditedSha so fresh PM threads inherit full consistency without chat bloat.",
     "3. Keep audits incremental and read-lean: read ROADMAP.json first, run git log --stat <lastAuditedSha>..HEAD (or last 10 commits if unset) instead of scanning the entire repo, never paste full ROADMAP.json in replies (give a 3-5 line summary), and delegate heavy multi-file deep dives to a read-only subagent.",
     "4. Suggest an appropriate effort level ('low', 'medium', 'high', or 'xhigh') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = Unity build/smoke, 'heavy' = UE 5.8 cook/Lumen GPU/Blender/soak) for every task.",
     "5. Respect the PC Resource Budget & Schedule below: NEVER launch heavy or medium tasks during 'light-only' windows or when CPU/GPU/RAM budget would overflow, and NEVER launch any tasks during 'exclusive' windows.",
-    "6. Route tasks by Burndown pacing bias: Astra 6.3 (front-load heavy systems/cars/physics), Gemini 4 Neon (balanced wave/content/QA), Claude Opus/Sonnet 5.5 (even-spread UI/shaders/feel).",
-    "7. When the user explicitly asks you to kick off or launch worker threads, check the PC Resource Budget first, then use t3_thread_launch with workspaceStrategy worktree and the task's recommended model + effort, and mark the task 'in-progress' in ROADMAP.json.",
+    "6. Route tasks by Burndown pacing bias: Astra 6.3 (front-load heavy systems/cars/physics), Gemini 4 Neon (balanced wave/content/QA), Claude Fable 5.2 (heavyweight creative/feel/design/architecture & rapid Claude surplus burn-down), Claude Opus/Sonnet 5.5 (even-spread UI/shaders/feel).",
+    "7. When the user explicitly asks you to kick off or launch worker threads, check the PC Resource Budget first, then use t3_thread_launch with workspaceStrategy worktree and the task's recommended model + effort, mark the task 'in-progress' and record its returned threadId in linkedThreadId in ROADMAP.json, and instruct the worker to flip its task status to 'done' in the main checkout's ROADMAP.json (by absolute path) upon completion.",
     "",
     "Managed ROADMAP.json files:",
     ...repoLines,

@@ -23,13 +23,13 @@ import {
   TargetIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { cn } from "../../lib/utils";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { useProjects } from "../../state/entities";
+import { useProjects, useThreadShells } from "../../state/entities";
 import { environmentPresentations } from "../../state/presentation";
 import { projectEnvironment } from "../../state/projects";
 import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
@@ -59,10 +59,12 @@ import {
   buildTaskKickoffPrompt,
   countDocumentTasks,
   createEmptyRoadmapDocument,
+  isRoadmapModelKey,
   modelOptionsForEffort,
   nextTaskIdForDocument,
   nextTaskStatus,
   parseRoadmapDocument,
+  reconcileFinishedRoadmapTasks,
   serializeRoadmapDocument,
   type ProjectRoadmapDocument,
   type RoadmapEffortLevel,
@@ -110,7 +112,9 @@ export function RoadmapPage() {
   const gt = useGT();
   const m = useMessages();
   const projects = useProjects();
+  const threadShells = useThreadShells();
   const handleNewThread = useNewThreadHandler();
+  const acknowledgedCompletionsRef = useRef<Map<string, string>>(new Map());
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
 
   const [now, setNow] = useState(() => Date.now());
@@ -230,6 +234,40 @@ export function RoadmapPage() {
       });
     }
   };
+
+  // Automatically flip in-progress tasks to "done" when their linked worker thread finishes.
+  const reconcileCompletedWorkers = useEffectEvent(
+    (shells: typeof threadShells, docs: Readonly<Record<string, ProjectRoadmapDocument>>) => {
+      if (liveProjects.length === 0 || shells.length === 0) return;
+      const threadsById = new Map(shells.map((thread) => [String(thread.id), thread]));
+      for (const project of liveProjects) {
+        const key = projectKeyOf(project);
+        const doc = docs[key];
+        if (!doc) continue;
+        const { nextDoc, completedTasks } = reconcileFinishedRoadmapTasks({
+          doc,
+          threadsById,
+          acknowledgedTokens: acknowledgedCompletionsRef.current,
+          projectKey: key,
+        });
+        if (completedTasks.length === 0) continue;
+        for (const completed of completedTasks) {
+          acknowledgedCompletionsRef.current.set(`${key}:${completed.taskId}`, completed.token);
+        }
+        void writeProjectDocument(project, nextDoc);
+        const ids = completedTasks.map((item) => item.taskId).join(", ");
+        toastManager.add({
+          type: "success",
+          title: gt`Auto-completed ${ids}`,
+          description: gt`Worker finished. PC resource slot freed in ROADMAP.json.`,
+        });
+      }
+    },
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs ROADMAP.json task completion from live T3 thread shells so PC resources free automatically
+  useEffect(() => {
+    reconcileCompletedWorkers(threadShells, docsByProject);
+  }, [threadShells, docsByProject]);
 
   // Live Burndown pace advisor
   const burndownState = readBurndownProfilesState();
@@ -477,7 +515,7 @@ export function RoadmapPage() {
       const spec = ROADMAP_MODELS[task.model];
       const created = await handleNewThread(scopeProjectRef(project.environmentId, project.id), {
         envMode: "worktree",
-        prompt: buildTaskKickoffPrompt(task, milestone.title),
+        prompt: buildTaskKickoffPrompt(task, milestone.title, project.workspaceRoot),
       });
       if (created) {
         useComposerDraftStore.getState().setModelSelection(
@@ -489,8 +527,28 @@ export function RoadmapPage() {
           },
           { replaceOptions: true },
         );
-        if (task.status === "todo") {
-          await handleCycleTaskStatus(project, milestone.id, task.id);
+        const key = projectKeyOf(project);
+        acknowledgedCompletionsRef.current.delete(`${key}:${task.id}`);
+        const doc = docsByProject[key];
+        if (doc) {
+          const nextStatus: RoadmapTaskStatus =
+            task.status === "todo" ? "in-progress" : task.status;
+          const nextDoc: ProjectRoadmapDocument = {
+            ...doc,
+            milestones: doc.milestones.map((m) =>
+              m.id === milestone.id
+                ? {
+                    ...m,
+                    tasks: m.tasks.map((t) =>
+                      t.id === task.id
+                        ? { ...t, status: nextStatus, linkedThreadId: created.threadId }
+                        : t,
+                    ),
+                  }
+                : m,
+            ),
+          };
+          await writeProjectDocument(project, nextDoc);
         }
       }
     } finally {
@@ -654,7 +712,9 @@ export function RoadmapPage() {
                           ? "astra"
                           : series.driver === "antigravity"
                             ? "gemini"
-                            : "claude-opus";
+                            : delta >= 15
+                              ? "claude-fable"
+                              : "claude-opus";
                       return (
                         <button
                           key={series.id}
@@ -1375,12 +1435,7 @@ export function RoadmapPage() {
                       <Select
                         value={draftModel}
                         onValueChange={(value) => {
-                          if (
-                            value === "astra" ||
-                            value === "gemini" ||
-                            value === "claude-opus" ||
-                            value === "claude-sonnet"
-                          ) {
+                          if (isRoadmapModelKey(value)) {
                             setDraftModel(value);
                           }
                         }}
@@ -1400,12 +1455,7 @@ export function RoadmapPage() {
                       <Select
                         value={draftVerifier}
                         onValueChange={(value) => {
-                          if (
-                            value === "astra" ||
-                            value === "gemini" ||
-                            value === "claude-opus" ||
-                            value === "claude-sonnet"
-                          ) {
+                          if (isRoadmapModelKey(value)) {
                             setDraftVerifier(value);
                           }
                         }}
