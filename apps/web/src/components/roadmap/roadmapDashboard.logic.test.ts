@@ -1,40 +1,106 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  INITIAL_ROADMAP_TASKS,
+  buildPmRolePrompt,
   buildTaskKickoffPrompt,
-  nextTaskCodeForProject,
+  countDocumentTasks,
+  createEmptyRoadmapDocument,
+  nextTaskIdForDocument,
   nextTaskStatus,
-  summarizeByProject,
+  parseRoadmapDocument,
+  serializeRoadmapDocument,
 } from "./roadmapDashboard.logic";
 
 describe("roadmapDashboard.logic", () => {
-  it("seeds all three game roadmaps with valid models and cross-provider verifiers", () => {
-    const summaries = summarizeByProject(INITIAL_ROADMAP_TASKS, [
-      "Touge Brawl",
-      "Gloves",
-      "SwingClimb",
+  it("parses and round-trips ROADMAP.json documents with milestones, goals, and tasks", () => {
+    const raw = JSON.stringify({
+      version: 1,
+      projectName: "Touge Brawl",
+      vision: "Stylized downhill touge roguelike.",
+      updatedAt: "2026-12-13T17:00:00.000Z",
+      lastAuditNote: "Kestrel running on Astra.",
+      milestones: [
+        {
+          id: "m1",
+          title: "M1: AAA Hero Cars",
+          goal: "Nail Kestrel and Ronin to AAA standard.",
+          targetDate: "2026-12-20",
+          tasks: [
+            {
+              id: "TB-01",
+              title: "Kestrel First-Article",
+              summary: "Upgrade Kestrel stance and shaders.",
+              acceptance: ["0 build errors", "Smoke PNGs pass"],
+              ownedPaths: ["Assets/Scripts/Presentation/Car/"],
+              model: "astra",
+              verifier: "claude-opus",
+              estimatedQuotaPercent: 12,
+              status: "in-progress",
+            },
+            {
+              id: "TB-02",
+              title: "Ronin Drift-Spec",
+              summary: "Apply Kestrel standard to Ronin.",
+              acceptance: ["Sockets flush"],
+              ownedPaths: ["Assets/Scripts/Presentation/Car/Bodies/"],
+              model: "astra",
+              verifier: "gemini",
+              estimatedQuotaPercent: 10,
+              status: "todo",
+            },
+          ],
+        },
+      ],
+    });
+
+    const doc = parseRoadmapDocument(raw, "Fallback");
+    expect(doc).not.toBeNull();
+    expect(doc?.projectName).toBe("Touge Brawl");
+    expect(doc?.milestones).toHaveLength(1);
+    expect(countDocumentTasks(doc!)).toEqual({ total: 2, todo: 1, inProgress: 1, done: 0 });
+    expect(nextTaskIdForDocument(doc!)).toBe("TB-03");
+
+    const reparsed = parseRoadmapDocument(serializeRoadmapDocument(doc!), "Fallback");
+    expect(reparsed?.milestones[0]?.tasks[0]?.acceptance).toEqual([
+      "0 build errors",
+      "Smoke PNGs pass",
     ]);
-    expect(summaries.find((s) => s.projectName === "Touge Brawl")?.total).toBe(13);
-    expect(summaries.find((s) => s.projectName === "Gloves")?.total).toBe(9);
-    expect(summaries.find((s) => s.projectName === "SwingClimb")?.total).toBe(9);
   });
 
-  it("generates sequential project task codes and cycles status cleanly", () => {
-    expect(nextTaskCodeForProject("Touge Brawl", INITIAL_ROADMAP_TASKS)).toBe("TB-14");
-    expect(nextTaskCodeForProject("Gloves", INITIAL_ROADMAP_TASKS)).toBe("GL-10");
-    expect(nextTaskCodeForProject("New Game", [])).toBe("NG-01");
-
+  it("cycles task statuses and builds kickoff + PM prompts cleanly", () => {
     expect(nextTaskStatus("todo")).toBe("in-progress");
     expect(nextTaskStatus("in-progress")).toBe("done");
     expect(nextTaskStatus("done")).toBe("todo");
-  });
 
-  it("builds a complete kickoff prompt including operating loop and cross-provider verifier", () => {
-    const task = INITIAL_ROADMAP_TASKS[1]!; // TB-02 Ronin
-    const prompt = buildTaskKickoffPrompt(task);
-    expect(prompt).toContain("Task TB-02: Ronin Drift-Spec Hero Car Overhaul");
-    expect(prompt).toContain("docs/T3_OPERATING_LOOP.md");
-    expect(prompt).toContain("Claude Opus 5.5");
+    const empty = createEmptyRoadmapDocument("SwingClimb");
+    expect(nextTaskIdForDocument(empty)).toBe("SW-01");
+
+    const kickoff = buildTaskKickoffPrompt(
+      {
+        id: "SC-01",
+        title: "Deterministic PB Ghost Racer",
+        summary: "Record and replay PB runs.",
+        acceptance: ["Zero perf regressions"],
+        ownedPaths: ["Source/SwingClimb/"],
+        model: "astra",
+        verifier: "gemini",
+        estimatedQuotaPercent: 12,
+        status: "todo",
+      },
+      "M6.1: Speedrun Ghosts",
+    );
+    expect(kickoff).toContain("Task SC-01: Deterministic PB Ghost Racer");
+    expect(kickoff).toContain("Gemini 4 Neon");
+    expect(kickoff).toContain("ROADMAP.json");
+
+    const pmPrompt = buildPmRolePrompt({
+      isPortfolio: false,
+      projectName: "Gloves",
+      projectPaths: [{ name: "Gloves", workspaceRoot: "C:\\Users\\jones\\Gloves" }],
+      paceSummary: [],
+      userInstruction: "Audit recent commits.",
+    });
+    expect(pmPrompt).toContain("Project Manager & Audit Agent for Gloves");
+    expect(pmPrompt).toContain("t3_thread_launch");
   });
 });
