@@ -4,6 +4,15 @@ import { msg } from "gt-react";
 
 import type { BurndownSeries } from "../usage/usageBurndown.logic";
 import { PROVIDER_PRESENTATION } from "../usage/usageProviders";
+import {
+  formatMinutesAsTime,
+  inferResourceProfile,
+  isResourceProfile,
+  type ActivePcModeResolution,
+  type PcResourceSettings,
+  type ResourceCost,
+  type ResourceProfile,
+} from "./roadmapResources.logic";
 
 export const ROADMAP_FILE_PATH = "ROADMAP.json";
 export const PORTFOLIO_PM_SCOPE = "portfolio";
@@ -120,6 +129,7 @@ export interface RoadmapTask {
   readonly ownedPaths: readonly string[];
   readonly model: RoadmapModelKey;
   readonly effort: RoadmapEffortLevel;
+  readonly resourceProfile: ResourceProfile;
   readonly verifier: RoadmapModelKey;
   readonly estimatedQuotaPercent: number;
   readonly status: RoadmapTaskStatus;
@@ -140,6 +150,8 @@ export interface ProjectRoadmapDocument {
   readonly vision: string;
   readonly updatedAt: string;
   readonly lastAuditNote?: string | undefined;
+  readonly lastAuditedSha?: string | undefined;
+  readonly pmMemory?: readonly string[] | undefined;
   readonly milestones: readonly RoadmapMilestone[];
 }
 
@@ -224,6 +236,8 @@ export function parseRoadmapDocument(
       vision?: unknown;
       updatedAt?: unknown;
       lastAuditNote?: unknown;
+      lastAuditedSha?: unknown;
+      pmMemory?: unknown;
       milestones?: unknown;
     };
     const milestones: RoadmapMilestone[] = [];
@@ -258,6 +272,15 @@ export function parseRoadmapDocument(
               ownedPaths: stringList(t.ownedPaths),
               model: isRoadmapModelKey(t.model) ? t.model : "astra",
               effort: isRoadmapEffortLevel(t.effort) ? t.effort : suggestedEffortForQuota(quota),
+              resourceProfile: isResourceProfile(t.resourceProfile)
+                ? t.resourceProfile
+                : inferResourceProfile({
+                    projectName:
+                      typeof doc.projectName === "string" ? doc.projectName : fallbackProjectName,
+                    title: t.title,
+                    summary: typeof t.summary === "string" ? t.summary : "",
+                    ownedPaths: stringList(t.ownedPaths),
+                  }),
               verifier: isRoadmapModelKey(t.verifier) ? t.verifier : "gemini",
               estimatedQuotaPercent: quota,
               status: isRoadmapTaskStatus(t.status) ? t.status : "todo",
@@ -279,6 +302,7 @@ export function parseRoadmapDocument(
         });
       }
     }
+    const pmMemory = stringList(doc.pmMemory).slice(0, 15);
     return {
       version: 1,
       projectName:
@@ -290,6 +314,10 @@ export function parseRoadmapDocument(
       ...(typeof doc.lastAuditNote === "string" && doc.lastAuditNote.trim()
         ? { lastAuditNote: doc.lastAuditNote.trim() }
         : {}),
+      ...(typeof doc.lastAuditedSha === "string" && doc.lastAuditedSha.trim()
+        ? { lastAuditedSha: doc.lastAuditedSha.trim() }
+        : {}),
+      ...(pmMemory.length > 0 ? { pmMemory } : {}),
       milestones,
     };
   } catch {
@@ -408,13 +436,41 @@ export function buildTaskKickoffPrompt(task: RoadmapTask, milestoneTitle?: strin
   return lines.join("\n");
 }
 
-export type PmQuickAction = "audit" | "split-goal" | "plan-today";
+export type PmQuickAction = "audit" | "split-goal" | "plan-today" | "save-memory";
+
+export function buildPmLiveTelemetryHeader(input: {
+  readonly paceSummary: readonly BurndownSeries[];
+  readonly pcStatus?: {
+    readonly activeMode: ActivePcModeResolution;
+    readonly runningUsage: ResourceCost;
+    readonly settings: PcResourceSettings;
+  };
+}): string {
+  const paceStr =
+    input.paceSummary.length > 0
+      ? input.paceSummary
+          .map(
+            (s) =>
+              `${s.shortLabel} ${Math.round(s.remainingPercent)}% left (safe today ${Math.round(s.safeTodayPercent)}%)`,
+          )
+          .join(" | ")
+      : "Check Usage -> Burndown";
+  const pcStr = input.pcStatus
+    ? `${input.pcStatus.activeMode.mode} (CPU ${input.pcStatus.runningUsage.cpu}/${input.pcStatus.activeMode.effectiveCapacity.cpu}, GPU ${input.pcStatus.runningUsage.gpu}/${input.pcStatus.activeMode.effectiveCapacity.gpu}, RAM ${input.pcStatus.runningUsage.ram}/${input.pcStatus.activeMode.effectiveCapacity.ram})`
+    : "full capacity";
+  return `[Live Telemetry]\nPace: ${paceStr}\nPC: ${pcStr}`;
+}
 
 export function buildPmRolePrompt(input: {
   readonly isPortfolio: boolean;
   readonly projectName: string;
   readonly projectPaths: readonly { readonly name: string; readonly workspaceRoot: string }[];
   readonly paceSummary: readonly BurndownSeries[];
+  readonly pcStatus?: {
+    readonly activeMode: ActivePcModeResolution;
+    readonly runningUsage: ResourceCost;
+    readonly settings: PcResourceSettings;
+  };
   readonly userInstruction: string;
 }): string {
   const paceLines =
@@ -425,6 +481,18 @@ export function buildPmRolePrompt(input: {
         )
       : ["- Check Usage -> Burndown for live weekly quotas."];
 
+  const pcLines = input.pcStatus
+    ? [
+        `- Active PC Mode: ${input.pcStatus.activeMode.mode} (CPU ${input.pcStatus.runningUsage.cpu}/${input.pcStatus.activeMode.effectiveCapacity.cpu}, GPU ${input.pcStatus.runningUsage.gpu}/${input.pcStatus.activeMode.effectiveCapacity.gpu}, RAM ${input.pcStatus.runningUsage.ram}/${input.pcStatus.activeMode.effectiveCapacity.ram})`,
+        ...input.pcStatus.settings.blocks
+          .filter((b) => b.enabled)
+          .map(
+            (b) =>
+              `- Scheduled ${b.mode}: "${b.label}" (${formatMinutesAsTime(b.startMinute)}-${formatMinutesAsTime(b.endMinute)})`,
+          ),
+      ]
+    : ["- Full PC capacity available."];
+
   const repoLines = input.projectPaths.map((p) => `- ${p.name}: ${p.workspaceRoot}\\ROADMAP.json`);
 
   return [
@@ -433,18 +501,22 @@ export function buildPmRolePrompt(input: {
       : `You are the dedicated Project Manager & Audit Agent for ${input.projectName}.`,
     "",
     "Your responsibilities:",
-    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-opus','claude-sonnet'], effort in ['low','medium','high','xhigh'], verifier, estimatedQuotaPercent, status in ['todo','in-progress','done']).",
-    "2. Suggest an appropriate effort level ('low', 'medium', 'high', or 'xhigh') for every task based on complexity and risk (low/medium for small fixes, high/xhigh for complex architecture, 3D car geometry, physics, or netcode).",
-    "2. Audit git logs, active T3 threads (via t3_thread_list), and codebase state to keep task statuses, milestone goals, and lastAuditNote accurate.",
-    "3. Split high-level goals into clear, readable, worktree-safe tasks with disjoint ownedPaths so multiple agents can run in parallel without merge conflicts.",
-    "4. Route tasks by Burndown pacing bias: Astra 6.3 (front-load heavy systems/cars/physics), Gemini 4 Neon (balanced wave/content/QA), Claude Opus/Sonnet 5.5 (even-spread UI/shaders/feel).",
-    "5. When the user explicitly asks you to kick off or launch worker threads, use t3_thread_launch with workspaceStrategy worktree and the task's recommended model, then mark the task 'in-progress' in ROADMAP.json.",
+    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-opus','claude-sonnet'], effort in ['low','medium','high','xhigh'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, status in ['todo','in-progress','done']).",
+    "2. Keep PM memory externalized and lean: store standing decisions, rejected ideas, and current focus in ROADMAP.json's pmMemory[] array (max 12 concise bullets, overwrite rather than append) and record lastAuditedSha so fresh PM threads inherit full consistency without chat bloat.",
+    "3. Keep audits incremental and read-lean: read ROADMAP.json first, run git log --stat <lastAuditedSha>..HEAD (or last 10 commits if unset) instead of scanning the entire repo, never paste full ROADMAP.json in replies (give a 3-5 line summary), and delegate heavy multi-file deep dives to a read-only subagent.",
+    "4. Suggest an appropriate effort level ('low', 'medium', 'high', or 'xhigh') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = Unity build/smoke, 'heavy' = UE 5.8 cook/Lumen GPU/Blender/soak) for every task.",
+    "5. Respect the PC Resource Budget & Schedule below: NEVER launch heavy or medium tasks during 'light-only' windows or when CPU/GPU/RAM budget would overflow, and NEVER launch any tasks during 'exclusive' windows.",
+    "6. Route tasks by Burndown pacing bias: Astra 6.3 (front-load heavy systems/cars/physics), Gemini 4 Neon (balanced wave/content/QA), Claude Opus/Sonnet 5.5 (even-spread UI/shaders/feel).",
+    "7. When the user explicitly asks you to kick off or launch worker threads, check the PC Resource Budget first, then use t3_thread_launch with workspaceStrategy worktree and the task's recommended model + effort, and mark the task 'in-progress' in ROADMAP.json.",
     "",
     "Managed ROADMAP.json files:",
     ...repoLines,
     "",
     "Live Burndown Pace Snapshot:",
     ...paceLines,
+    "",
+    "Live PC Resource Budget & Schedule:",
+    ...pcLines,
     "",
     `Request: ${input.userInstruction}`,
   ].join("\n");
@@ -453,10 +525,12 @@ export function buildPmRolePrompt(input: {
 export function quickActionInstruction(action: PmQuickAction, projectName: string): string {
   switch (action) {
     case "audit":
-      return `Audit ${projectName}: inspect recent git commits and active T3 threads, update task statuses and lastAuditNote directly in ROADMAP.json, and report any newly discovered gaps or regressions.`;
+      return `Audit ${projectName}: read ROADMAP.json (including pmMemory and lastAuditedSha), inspect git commits since lastAuditedSha and active T3 threads, update task statuses, lastAuditNote, and lastAuditedSha directly in ROADMAP.json, and reply with a concise 5-line summary of changes or regressions.`;
     case "split-goal":
-      return `Review the active milestone goals in ${projectName}'s ROADMAP.json and propose or split any large tasks into crisp, parallel-safe worktree tasks with clear acceptance criteria and model assignments.`;
+      return `Review the active milestone goals in ${projectName}'s ROADMAP.json and propose or split any large tasks into crisp, parallel-safe worktree tasks with clear acceptance criteria, effort level, resourceProfile, and model assignments.`;
     case "plan-today":
-      return `Based on the live Burndown Pace Snapshot above, recommend the exact 2-3 parallel tasks I should kick off right now to stay on pace, and ask if you should launch them via t3_thread_launch.`;
+      return `Based on the Live Telemetry above, recommend the exact 2-3 parallel tasks I should kick off right now to stay on pace within the current PC resource budget, and ask if you should launch them via t3_thread_launch.`;
+    case "save-memory":
+      return `Save PM memory for ${projectName} before rolling over to a fresh thread: update ROADMAP.json with any new standing decisions, rejected ideas, or blockers in pmMemory (keep <= 12 concise bullets) and set lastAuditedSha to current git HEAD. Reply with a 3-line confirmation.`;
   }
 }

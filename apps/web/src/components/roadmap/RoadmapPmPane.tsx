@@ -16,6 +16,7 @@ import {
   GaugeIcon,
   PlusIcon,
   RefreshCwIcon,
+  SaveIcon,
 } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
@@ -30,10 +31,16 @@ import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { toastManager } from "../ui/toast";
 import type { BurndownSeries } from "../usage/usageBurndown.logic";
+import type {
+  ActivePcModeResolution,
+  PcResourceSettings,
+  ResourceCost,
+} from "./roadmapResources.logic";
 import {
   PORTFOLIO_PM_SCOPE,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
+  buildPmLiveTelemetryHeader,
   buildPmRolePrompt,
   modelOptionsForEffort,
   quickActionInstruction,
@@ -50,6 +57,7 @@ export function RoadmapPmPane({
   activeProject,
   allProjects,
   paceSummary,
+  pcStatus,
   pendingPrompt,
   onClearPendingPrompt,
   onSyncRoadmaps,
@@ -58,6 +66,11 @@ export function RoadmapPmPane({
   readonly activeProject: EnvironmentProject | null;
   readonly allProjects: readonly EnvironmentProject[];
   readonly paceSummary: readonly BurndownSeries[];
+  readonly pcStatus: {
+    readonly activeMode: ActivePcModeResolution;
+    readonly runningUsage: ResourceCost;
+    readonly settings: PcResourceSettings;
+  };
   readonly pendingPrompt: string | null;
   readonly onClearPendingPrompt: () => void;
   readonly onSyncRoadmaps: () => void;
@@ -132,12 +145,13 @@ export function RoadmapPmPane({
       const useExisting = !forceNew && threadExists && storedRef !== null;
       const targetThreadId = useExisting ? ThreadId.make(storedRef.threadId) : newThreadId();
       const outgoingText = useExisting
-        ? userInstruction
+        ? `${buildPmLiveTelemetryHeader({ paceSummary, pcStatus })}\n\n${userInstruction}`
         : buildPmRolePrompt({
             isPortfolio,
             projectName: hostProject.title,
             projectPaths: managedProjects,
             paceSummary,
+            pcStatus,
             userInstruction,
           });
 
@@ -344,6 +358,17 @@ export function RoadmapPmPane({
           <GaugeIcon className="size-3" />
           <T>Plan today</T>
         </Button>
+        {threadExists ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={sending || hostProject === null}
+            onClick={() => handleQuickAction("save-memory")}
+          >
+            <SaveIcon className="size-3" />
+            <T>Save memory</T>
+          </Button>
+        ) : null}
       </div>
 
       {/* Embedded real T3 Code ChatView or Start Card */}

@@ -84,6 +84,7 @@ describe("roadmapDashboard.logic", () => {
         ownedPaths: ["Source/SwingClimb/"],
         model: "astra",
         effort: "xhigh",
+        resourceProfile: "medium",
         verifier: "gemini",
         estimatedQuotaPercent: 12,
         status: "todo",
