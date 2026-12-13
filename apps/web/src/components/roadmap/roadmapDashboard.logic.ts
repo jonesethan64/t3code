@@ -163,6 +163,31 @@ export interface StoredPmThreadRef {
 
 const PM_THREADS_STORAGE_KEY = "t3code:roadmap-pm-threads:v1";
 const PM_MODELS_STORAGE_KEY = "t3code:roadmap-pm-models:v1";
+const PM_EFFORTS_STORAGE_KEY = "t3code:roadmap-pm-efforts:v1";
+
+export function readPmEffortMap(): Readonly<Record<string, RoadmapEffortLevel>> {
+  try {
+    const raw = globalThis.localStorage?.getItem(PM_EFFORTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return {};
+    const result: Record<string, RoadmapEffortLevel> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (isRoadmapEffortLevel(value)) result[key] = value;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function savePmEffortMap(map: Readonly<Record<string, RoadmapEffortLevel>>): void {
+  try {
+    globalThis.localStorage?.setItem(PM_EFFORTS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
 
 export function readPmModelMap(): Readonly<Record<string, RoadmapModelKey>> {
   try {

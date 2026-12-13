@@ -40,17 +40,22 @@ import type {
 } from "./roadmapResources.logic";
 import {
   PORTFOLIO_PM_SCOPE,
+  ROADMAP_EFFORT_LABELS,
+  ROADMAP_EFFORT_ORDER,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   buildPmLiveTelemetryHeader,
   buildPmRolePrompt,
   modelOptionsForEffort,
   quickActionInstruction,
+  readPmEffortMap,
   readPmModelMap,
   readPmThreadMap,
+  savePmEffortMap,
   savePmModelMap,
   savePmThreadMap,
   type PmQuickAction,
+  type RoadmapEffortLevel,
   type RoadmapModelKey,
   type StoredPmThreadRef,
 } from "./roadmapDashboard.logic";
@@ -88,6 +93,8 @@ export function RoadmapPmPane({
     useState<Readonly<Record<string, StoredPmThreadRef>>>(readPmThreadMap);
   const [pmModels, setPmModels] =
     useState<Readonly<Record<string, RoadmapModelKey>>>(readPmModelMap);
+  const [pmEfforts, setPmEfforts] =
+    useState<Readonly<Record<string, RoadmapEffortLevel>>>(readPmEffortMap);
   const [initialDraft, setInitialDraft] = useState("");
   const [sending, setSending] = useState(false);
 
@@ -96,11 +103,8 @@ export function RoadmapPmPane({
     ? PORTFOLIO_PM_SCOPE
     : `${activeProject.environmentId}:${activeProject.id}`;
   const selectedPmModel: RoadmapModelKey = pmModels[scopeKey] ?? "gemini";
-  const setSelectedPmModel = (nextModel: RoadmapModelKey) => {
-    const nextMap: Record<string, RoadmapModelKey> = { ...pmModels, [scopeKey]: nextModel };
-    setPmModels(nextMap);
-    savePmModelMap(nextMap);
-  };
+  const selectedPmEffort: RoadmapEffortLevel =
+    pmEfforts[scopeKey] ?? ROADMAP_MODELS[selectedPmModel].defaultEffort;
   const hostProject = activeProject ?? allProjects[0] ?? null;
   const storedRef = pmThreads[scopeKey] ?? null;
 
@@ -114,6 +118,34 @@ export function RoadmapPmPane({
   const threadShell = useQuietThreadShell(scopedRef);
   const threadExists = storedRef !== null && threadShell !== null;
   const updatedAt = threadShell?.updatedAt ?? null;
+
+  const syncComposerSelection = (modelKey: RoadmapModelKey, effort: RoadmapEffortLevel) => {
+    if (!threadExists || scopedRef === null) return;
+    const spec = ROADMAP_MODELS[modelKey];
+    useComposerDraftStore.getState().setModelSelection(
+      scopedRef,
+      {
+        instanceId: ProviderInstanceId.make(spec.instanceId),
+        model: spec.model,
+        options: modelOptionsForEffort(modelKey, effort),
+      },
+      { replaceOptions: true },
+    );
+  };
+
+  const setSelectedPmModel = (nextModel: RoadmapModelKey) => {
+    const nextMap: Record<string, RoadmapModelKey> = { ...pmModels, [scopeKey]: nextModel };
+    setPmModels(nextMap);
+    savePmModelMap(nextMap);
+    syncComposerSelection(nextModel, selectedPmEffort);
+  };
+
+  const setSelectedPmEffort = (nextEffort: RoadmapEffortLevel) => {
+    const nextMap: Record<string, RoadmapEffortLevel> = { ...pmEfforts, [scopeKey]: nextEffort };
+    setPmEfforts(nextMap);
+    savePmEffortMap(nextMap);
+    syncComposerSelection(selectedPmModel, nextEffort);
+  };
 
   // Auto-sync ROADMAP.json whenever the PM agent thread updates.
   const lastUpdatedRef = useRef<string | null>(null);
@@ -138,7 +170,7 @@ export function RoadmapPmPane({
       const modelSelection: ModelSelection = {
         instanceId: ProviderInstanceId.make(modelSpec.instanceId),
         model: modelSpec.model,
-        options: modelOptionsForEffort(selectedPmModel, modelSpec.defaultEffort),
+        options: modelOptionsForEffort(selectedPmModel, selectedPmEffort),
       };
       const managedProjects = isPortfolio
         ? allProjects.map((p) => ({ name: p.title, workspaceRoot: p.workspaceRoot }))
@@ -315,6 +347,30 @@ export function RoadmapPmPane({
               {ROADMAP_MODEL_ORDER.map((key) => (
                 <SelectItem key={key} value={key}>
                   {m(ROADMAP_MODELS[key].label)}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+          <Select
+            value={selectedPmEffort}
+            onValueChange={(value) => {
+              if (value === "low" || value === "medium" || value === "high" || value === "xhigh") {
+                setSelectedPmEffort(value);
+              }
+            }}
+          >
+            <SelectTrigger
+              aria-label={gt`PM agent effort level`}
+              size="compact"
+              variant="ghost"
+              className="w-auto min-w-0"
+            >
+              <SelectValue>{m(ROADMAP_EFFORT_LABELS[selectedPmEffort])}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {ROADMAP_EFFORT_ORDER.map((level) => (
+                <SelectItem key={level} value={level}>
+                  {m(ROADMAP_EFFORT_LABELS[level])}
                 </SelectItem>
               ))}
             </SelectPopup>
