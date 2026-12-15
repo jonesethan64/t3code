@@ -2145,9 +2145,9 @@ export function RoadmapPage() {
                             ).length;
                             const mTotal = milestone.tasks.length;
                             const mPct = mTotal > 0 ? Math.round((mDone / mTotal) * 100) : 0;
-                            const visibleTasks = milestone.tasks
-                              .filter((t) => matchesTaskFilter(t, doc.projectName, milestone.title))
-                              .toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+                            const visibleTasks = milestone.tasks.filter((t) =>
+                              matchesTaskFilter(t, doc.projectName, milestone.title),
+                            );
 
                             if (!visibleTasks.length) return null;
                             return (
