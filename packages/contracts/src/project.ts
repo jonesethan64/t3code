@@ -555,6 +555,22 @@ export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileErro
 }
 
 export const ProjectWriteFileInput = Schema.Struct({
+  roadmapStarts: Schema.optional(
+    Schema.Struct({
+      ids: Schema.Array(Schema.NonEmptyString),
+      capacity: Schema.Tuple([Schema.Number, Schema.Number, Schema.Number]),
+      windows: Schema.Array(
+        Schema.Struct({
+          days: Schema.Array(Schema.Number),
+          start: Schema.String,
+          end: Schema.String,
+          mode: Schema.Literals(["exclusive", "light-only"]),
+        }),
+      ),
+      quota: Schema.Record(Schema.String, Schema.Number),
+    }),
+  ),
+  expectedRoadmap: Schema.optional(Schema.NullOr(Schema.String)),
   cwd: TrimmedNonEmptyString,
   relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_FILE_PATH_MAX_LENGTH)),
   contents: Schema.String,

@@ -1,3 +1,4 @@
+import { replacePm, visibleChats } from "./pmVisibility";
 import { describe, expect, it } from "vite-plus/test";
 import type { ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 
@@ -6,11 +7,9 @@ import {
   buildTaskKickoffPrompt,
   countDocumentTasks,
   createEmptyRoadmapDocument,
-  getLinkedThreadCompletionToken,
+  workerActivity,
   nextTaskIdForDocument,
-  nextTaskStatus,
   parseRoadmapDocument,
-  reconcileFinishedRoadmapTasks,
   serializeRoadmapDocument,
   type RoadmapLinkedThreadState,
 } from "./roadmapDashboard.logic";
@@ -72,10 +71,6 @@ describe("roadmapDashboard.logic", () => {
   });
 
   it("cycles task statuses and builds kickoff + PM prompts cleanly", () => {
-    expect(nextTaskStatus("todo")).toBe("in-progress");
-    expect(nextTaskStatus("in-progress")).toBe("done");
-    expect(nextTaskStatus("done")).toBe("todo");
-
     const empty = createEmptyRoadmapDocument("SwingClimb");
     expect(nextTaskIdForDocument(empty)).toBe("SW-01");
 
@@ -113,7 +108,7 @@ describe("roadmapDashboard.logic", () => {
     expect(pmPrompt).toContain("claude-fable");
   });
 
-  it("auto-flips in-progress tasks when their linked worker thread finishes without fighting manual re-opens", () => {
+  it("distinguishes activity from delivery", () => {
     const makeThread = (
       overrides: Partial<RoadmapLinkedThreadState> = {},
     ): RoadmapLinkedThreadState => ({
@@ -131,61 +126,10 @@ describe("roadmapDashboard.logic", () => {
       ...overrides,
     });
 
-    // Draft / running / waiting / failed threads must NOT auto-complete.
-    expect(getLinkedThreadCompletionToken(makeThread())).toBeNull();
-    expect(
-      getLinkedThreadCompletionToken(
-        makeThread({
-          latestRun: {
-            runId: "run-1" as RunId,
-            status: "running",
-            requestedAt: null,
-            startedAt: null,
-            completedAt: null,
-            assistantMessageId: null,
-          },
-          runtime: {
-            status: "running",
-            activeRunId: "run-1" as RunId,
-            providerInstanceId: "codex" as ProviderInstanceId,
-            providerName: null,
-            lastError: null,
-            updatedAt: "2026-12-13T19:00:00.000Z",
-          },
-        }),
-      ),
-    ).toBeNull();
-    expect(
-      getLinkedThreadCompletionToken(
-        makeThread({
-          latestRun: {
-            runId: "run-1" as RunId,
-            status: "completed",
-            requestedAt: null,
-            startedAt: null,
-            completedAt: "2026-12-13T19:05:00.000Z",
-            assistantMessageId: null,
-          },
-          hasPendingApprovals: true,
-        }),
-      ),
-    ).toBeNull();
-    expect(
-      getLinkedThreadCompletionToken(
-        makeThread({
-          latestRun: {
-            runId: "run-1" as RunId,
-            status: "failed",
-            requestedAt: null,
-            startedAt: null,
-            completedAt: "2026-12-13T19:05:00.000Z",
-            assistantMessageId: null,
-          },
-        }),
-      ),
-    ).toBeNull();
-
-    // Completed & idle thread returns a stable run token.
+    expect(workerActivity(makeThread())).toBe("draft");
+    expect(workerActivity(null)).toBe("missing");
+    expect(workerActivity(makeThread({ runningSubagentCount: 1 }))).toBe("active");
+    expect(workerActivity(makeThread({ hasPendingApprovals: true }))).toBe("waiting");
     const completedThread = makeThread({
       latestRun: {
         runId: "run-4" as RunId,
@@ -204,61 +148,27 @@ describe("roadmapDashboard.logic", () => {
         updatedAt: "2026-12-13T19:18:30.000Z",
       },
     });
-    expect(getLinkedThreadCompletionToken(completedThread)).toBe("run:run-4");
+    expect(workerActivity(completedThread)).toBe("completed");
+  });
+});
 
-    const doc = parseRoadmapDocument(
-      JSON.stringify({
-        version: 1,
-        projectName: "SwingClimb",
-        vision: "",
-        updatedAt: "2026-12-13T19:00:00.000Z",
-        milestones: [
-          {
-            id: "m1",
-            title: "M6.0",
-            goal: "Audit",
-            tasks: [
-              {
-                id: "SC-11",
-                title: "Movement Audit",
-                summary: "",
-                acceptance: [],
-                ownedPaths: [],
-                model: "astra",
-                effort: "high",
-                resourceProfile: "medium",
-                verifier: "gemini",
-                estimatedQuotaPercent: 11,
-                status: "in-progress",
-                linkedThreadId: "thread-1",
-              },
-            ],
-          },
-        ],
-      }),
-      "SwingClimb",
-    )!;
-
-    const threadsById = new Map<string, RoadmapLinkedThreadState>([["thread-1", completedThread]]);
-    const ack = new Map<string, string>();
-    const first = reconcileFinishedRoadmapTasks({
-      doc,
-      threadsById,
-      acknowledgedTokens: ack,
-      projectKey: "env:sc",
+describe("PM sidebar preference", () => {
+  it("hides project and portfolio chats by environment and keeps rotated chats discoverable when enabled", () => {
+    const ref = { environmentId: "desktop", threadId: "first", projectId: "project" };
+    const rows = [
+      { environmentId: "desktop", id: "first" },
+      { environmentId: "desktop", id: "second" },
+      { environmentId: "desktop", id: "portfolio" },
+      { environmentId: "remote", id: "first" },
+      { environmentId: "desktop", id: "worker" },
+    ];
+    const initial = { project: ref, portfolio: { ...ref, threadId: "portfolio" } };
+    const rotated = replacePm(replacePm(initial, "project"), "project", {
+      ...ref,
+      threadId: "second",
     });
-    expect(first.completedTasks).toHaveLength(1);
-    expect(first.nextDoc.milestones[0]?.tasks[0]?.status).toBe("done");
-
-    // If user manually re-opens the task without starting a new run, acknowledged token prevents fighting them.
-    ack.set("env:sc:SC-11", first.completedTasks[0]!.token);
-    const second = reconcileFinishedRoadmapTasks({
-      doc,
-      threadsById,
-      acknowledgedTokens: ack,
-      projectKey: "env:sc",
-    });
-    expect(second.completedTasks).toHaveLength(0);
-    expect(second.nextDoc.milestones[0]?.tasks[0]?.status).toBe("in-progress");
+    expect(visibleChats(rows, rotated, false)).toEqual(rows.slice(3));
+    expect(visibleChats(rows, rotated, true)).toBe(rows);
+    expect(visibleChats(rows, {}, false)).toBe(rows);
   });
 });

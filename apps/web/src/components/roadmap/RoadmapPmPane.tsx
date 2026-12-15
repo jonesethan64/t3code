@@ -1,3 +1,4 @@
+import { replacePm, usePmThreads, useShowPmChats } from "./pmVisibility";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
@@ -23,7 +24,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { newMessageId, newThreadId } from "../../lib/utils";
-import { useQuietThreadShell } from "../../state/entities";
+import { useQuietThreadShell, useThreadShells } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import ChatView from "../ChatView";
@@ -51,14 +52,11 @@ import {
   quickActionInstruction,
   readPmEffortMap,
   readPmModelMap,
-  readPmThreadMap,
   savePmEffortMap,
   savePmModelMap,
-  savePmThreadMap,
   type PmQuickAction,
   type RoadmapEffortLevel,
   type RoadmapModelKey,
-  type StoredPmThreadRef,
 } from "./roadmapDashboard.logic";
 
 export function RoadmapPmPane({
@@ -90,13 +88,14 @@ export function RoadmapPmPane({
     reportFailure: false,
   });
 
-  const [pmThreads, setPmThreads] =
-    useState<Readonly<Record<string, StoredPmThreadRef>>>(readPmThreadMap);
+  const [pmThreads, setPmThreads] = usePmThreads();
+  const [showPm, setShowPm] = useShowPmChats();
   const [pmModels, setPmModels] =
     useState<Readonly<Record<string, RoadmapModelKey>>>(readPmModelMap);
   const [pmEfforts, setPmEfforts] =
     useState<Readonly<Record<string, RoadmapEffortLevel>>>(readPmEffortMap);
   const [initialDraft, setInitialDraft] = useState("");
+  const [batchSize, setBatchSize] = useState(20);
   const [sending, setSending] = useState(false);
 
   const isPortfolio = activeProject === null;
@@ -117,8 +116,16 @@ export function RoadmapPmPane({
         )
       : null;
   const threadShell = useQuietThreadShell(scopedRef);
+  const allThreadShells = useThreadShells();
   const threadExists = storedRef !== null && threadShell !== null;
-  const updatedAt = threadShell?.updatedAt ?? null;
+  const pmThreadIds = new Set(
+    Object.values(pmThreads).map((ref) => `${ref.environmentId}:${ref.threadId}`),
+  );
+  const allPmUpdatedSignature = allThreadShells
+    .filter((s) => pmThreadIds.has(`${s.environmentId}:${s.id}`))
+    .map((s) => `${s.id}:${s.updatedAt ?? ""}`)
+    .toSorted()
+    .join("|");
 
   const syncComposerSelection = (modelKey: RoadmapModelKey, effort: RoadmapEffortLevel) => {
     if (!threadExists || scopedRef === null) return;
@@ -148,20 +155,20 @@ export function RoadmapPmPane({
     syncComposerSelection(selectedPmModel, nextEffort);
   };
 
-  // Auto-sync ROADMAP.json whenever the PM agent thread updates.
+  // Auto-sync ROADMAP.json whenever ANY PM agent thread updates.
   const lastUpdatedRef = useRef<string | null>(null);
   const triggerSync = useEffectEvent(() => {
     onSyncRoadmaps();
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reloads ROADMAP.json when the embedded PM thread updates
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reloads ROADMAP.json when any embedded PM thread updates
   useEffect(() => {
-    if (updatedAt !== null && updatedAt !== lastUpdatedRef.current) {
+    if (allPmUpdatedSignature && allPmUpdatedSignature !== lastUpdatedRef.current) {
       if (lastUpdatedRef.current !== null) {
         triggerSync();
       }
-      lastUpdatedRef.current = updatedAt;
+      lastUpdatedRef.current = allPmUpdatedSignature;
     }
-  }, [updatedAt]);
+  }, [allPmUpdatedSignature]);
 
   const sendToPm = async (userInstruction: string, forceNew = false) => {
     if (sending || hostProject === null) return;
@@ -233,16 +240,13 @@ export function RoadmapPmPane({
       }
 
       if (!useExisting) {
-        const nextMap: Record<string, StoredPmThreadRef> = {
-          ...pmThreads,
-          [scopeKey]: {
+        setPmThreads((prev) =>
+          replacePm(prev, scopeKey, {
             environmentId: hostProject.environmentId,
             threadId: targetThreadId,
             projectId: hostProject.id,
-          },
-        };
-        setPmThreads(nextMap);
-        savePmThreadMap(nextMap);
+          }),
+        );
       }
     } finally {
       setSending(false);
@@ -280,8 +284,8 @@ export function RoadmapPmPane({
   }, [pendingPrompt]);
 
   const handleQuickAction = (action: PmQuickAction) => {
-    const label = isPortfolio ? "all 3 projects" : (hostProject?.title ?? "this project");
-    stagePmPrompt(quickActionInstruction(action, label));
+    const label = isPortfolio ? "each registered project" : (hostProject?.title ?? "this project");
+    stagePmPrompt(quickActionInstruction(action, label, batchSize));
   };
 
   const openInMainView = () => {
@@ -296,10 +300,7 @@ export function RoadmapPmPane({
   };
 
   const resetPmThread = () => {
-    const next = { ...pmThreads };
-    delete next[scopeKey];
-    setPmThreads(next);
-    savePmThreadMap(next);
+    setPmThreads((prev) => replacePm(prev, scopeKey));
   };
 
   return (
@@ -402,6 +403,37 @@ export function RoadmapPmPane({
         </div>
       </div>
 
+      <label className="flex cursor-pointer items-center gap-2 px-3 pt-2 text-xs text-muted-foreground">
+        <input
+          type="checkbox"
+          checked={showPm}
+          onChange={(event) => setShowPm(event.currentTarget.checked)}
+        />
+        <T>Show PM chats in sidebar</T>
+      </label>
+      <div className="flex flex-wrap items-center gap-2 px-3 pt-2 text-xs">
+        <label className="flex items-center gap-2">
+          <T>New tasks per project</T>
+          <select
+            className="rounded border bg-background px-1 py-1"
+            value={batchSize}
+            onChange={(e) => setBatchSize(Number(e.currentTarget.value))}
+          >
+            {[5, 10, 20, 30, 50].map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </select>
+        </label>
+        <Button
+          size="xs"
+          disabled={sending || !hostProject}
+          onClick={() => handleQuickAction("expand")}
+        >
+          <T>Grow queue</T>
+        </Button>
+      </div>
       {/* Quick Action Chips */}
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 px-3 py-2">
         <Button

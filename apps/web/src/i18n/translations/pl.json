@@ -17176,6 +17176,9 @@
     ]
   ],
   "095a31bac63ac346": "Nie można zaktualizować pull requestu wątku",
+  "405ab535e16e1894": "Back to tasks",
+  "27291755f29e210e": "Refresh usage",
+  "5db552b9bd29934e": "Some environments have not reported usage yet.",
   "864a3c4e018e6a72": "Low",
   "7e36083152d9e86f": "Med",
   "b8a476b047eed214": "High",
@@ -17190,17 +17193,25 @@
   "826deb7fd6e8d7e8": "Opus 5.5",
   "f8e3dd9244b2b280": "Claude Sonnet 5.5",
   "f733daff491b98ae": "Sonnet 5.5",
-  "bbc2678f3f63eee6": "Could not save ROADMAP.json",
-  "5cc41015c942cdba": ["Auto-completed ", ["_gt_1"]],
-  "cc32b5f3d251776a": "Worker finished. PC resource slot freed in ROADMAP.json.",
+  "3272771d23f9d49c": "Save failed or roadmap changed. Refreshing the latest version.",
   "9030b6ddd8b46a1f": "M1: Active Goals",
+  "8bcca375e048822e": "Added to Approved Queue (click Send to auto-run)",
+  "1eb9ba7fbfde9620": "Task deferred",
+  "4f5d555ecc13ce56": "Task rejected",
+  "f40ee6f503c3f54a": "Task restored",
+  "b84e154f4c6823cb": "Approved queue sent to auto-run",
+  "9aca7ddb7f861cb1": "Auto-start approval revoked",
+  "cdf7bfb0b309d6c0": "Auto-start settings updated",
   "98007b8258d7e514": "Enter a valid start and end time",
   "d6d08b64eec9c7b8": "Select at least one day of the week",
   "df63afda673b212b": "Full PC Use",
   "9e4551e04994220c": "Light Tasks Only",
+  "6610ff2f8cadb313": "Reopen this task before starting another worker",
   "e63046a5a243ba3c": "Held by PC budget",
+  "297154abd5875d04": "Draft created without a task link",
   "2bb5dc5a189602bb": "Roadmap",
   "682208fa285104d5": "Roadmap breadcrumb",
+  "a5b403ea45af99f8": "Roadmap view",
   "8e4dcaa6c8c2b158": "Reload ROADMAP.json files",
   "ba2773577c0b84a6": "CPU",
   "b2b1d2fb11481e7d": "GPU",
@@ -17227,18 +17238,14 @@
   "3e59db9737ad1d1f": "PC resource load",
   "c21208a62ece0abd": "Estimated weekly quota %",
   "443bad8f28aac921": "Plain-English goal / summary of what this task accomplishes",
+  "cedbd54bbec0d8ce": "Owned files or folders for auto-start (comma separated)",
   "34ba827bda3563a1": "Acceptance criteria (one bullet per line)",
   "e3dfe0b99cc201ff": "Status filter",
   "da6732197a0ef1d3": "Model filter",
   "7a1bdf14e8d30db5": "Search goals & tasks...",
-  "aa6c6a5175d8b90f": ["Cycle status for ", ["title"]],
-  "847df6967302f8ef": ["Effort level for ", ["title"]],
-  "06c8ce92617dd287": ["PC load for ", ["title"]],
-  "0acd4feb556829bf": ["Ask PM about ", ["title"]],
-  "fc059ad14914b7c7": ["Kick off ", ["title"]],
-  "a71dbfe78544267d": ["Usuń ", ["title"]],
+  "dd0e66edfc365dd3": ["Select ", ["title"]],
   "c52aa90725eb6943": "Roadmap",
-  "ec177e03ebeee1f6": [
+  "c308426fbb4a1000": [
     {
       "i": 1,
       "v": "v"
@@ -17248,7 +17255,7 @@
       "i": 2,
       "v": "v"
     },
-    " queued ·",
+    " to do ·",
     " ",
     {
       "i": 3,
@@ -17256,6 +17263,8 @@
     },
     " done"
   ],
+  "fb976abe5b22bbe6": "Tasks",
+  "d9bb648cc83b5014": "Burndown",
   "9f5028cc4b8fa000": "Add task",
   "de8e981f2c52c84c": "PM Agent",
   "e65911b6a73264a4": "All Projects",
@@ -17284,7 +17293,6 @@
       "v": "v"
     }
   ],
-  "3fa78d6e41f98e89": "Force kick off",
   "5efcd0c3a4c8ac46": "PC Resource Capacity & Planned Windows",
   "d0afeba9f90df149": "Task weights: Light (1/0/1) · Med Load (2/1/2) · Heavy (4/3/4)",
   "ee028b4f46a2c336": "CPU",
@@ -17298,13 +17306,67 @@
   "f498d1dbaa417eae": "Add window",
   "c24e68bdb3ed4840": "Save to ROADMAP.json",
   "2543655df54b5176": "Active",
+  "f6a91589456cca50": "Zatwierdzone",
   "3c6c746fd9d96b14": "Queued",
   "622a159ad0eabdcb": "Running",
+  "dafd78eac5714272": "Deferred",
+  "da048c35113aca82": "Rejected",
   "a65ad03dda72be9a": "All",
   "846db57c25342778": "All models",
   "9e9a399092601d3a": "Fits budget",
+  "177661469eb15fc8": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " approved ·",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " ",
+    "auto-queued"
+  ],
+  "7d8972a7cd1e9332": "Sync to PM",
+  "4047e97a0fc26a47": [
+    "Approved Queue · ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ready to send"
+  ],
+  "211ce14cb2f50a69": [
+    "Send ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " to auto-queue"
+  ],
+  "dab70517c3145861": "Select eligible",
+  "4f113bb0bc732b3d": "Clear",
+  "eb8b7544bff3507e": [
+    "Auto-start ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " selected"
+  ],
+  "f75959a4d9ddda5b": [
+    "Cancel ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " starts"
+  ],
+  "5314deb207e8f59c": "Auto-start waits up to 24 hours for capacity. After independent review it opens a PR to the remote default branch. No auto-merge.",
+  "f2f6b7bab7819b7e": "Project notes",
   "8b95fd7243fb34d2": "No tasks match the current filter in this milestone.",
-  "f6c3aab6f0aed8b2": "Kick off",
+  "4a1c1eef6317694d": "Acceptance criteria & files",
   "c82f4314313ad4eb": "Could not message PM agent",
   "5755cad02dafe42e": [["project"], " PM & Auditor"],
   "f4d3dcbacfd6ded0": "PM agent model",
@@ -17316,6 +17378,9 @@
   "2975d11d4897c1c0": "Pick a quick action above or type instructions for the PM Agent...",
   "cded60fbe32ae9bd": "Portfolio PM & Auditor",
   "8410ed22dd526982": "Direct ROADMAP.json sync & thread launch",
+  "0adfcd821f6c8de4": "Show PM chats in sidebar",
+  "b15e62389f2963db": "New tasks per project",
+  "c6a8dbce83b65fe8": "Grow queue",
   "0e05184386aa1f4e": "Audit & sync",
   "1de347ae18f15823": "Split goal",
   "cf8e974377cb31bc": "Plan today",
@@ -17341,6 +17406,197 @@
   "6410d504a489b1be": "Sat",
   "1a7ca8798cf89d1b": "Light only",
   "920c52e1c13d0a62": "Over budget",
+  "b410f4d2d36f377c": ["Worker model for ", ["title"]],
+  "23ee0f6cff23c335": ["Effort for ", ["title"]],
+  "06c8ce92617dd287": ["PC load for ", ["title"]],
+  "cead3568fcbbc7c0": ["Reviewer for ", ["title"]],
+  "0b95fc17ff01243f": ["Decrease priority for ", ["title"]],
+  "b63f04b0c3e15fe5": ["Increase priority for ", ["title"]],
+  "0acd4feb556829bf": ["Ask PM about ", ["title"]],
+  "c57692ecba4f009c": "Ask PM",
+  "31c4667096f84f07": "Open a worker draft with these settings",
+  "3698e2418a542c2b": "Withdraw this start before the worker launches",
+  "99593b105928421b": "Remove from Approved Queue",
+  "264885dcb76576d4": "Approve and stage in Approved Queue (auto-queue waits until you click Send)",
+  "4c332f0ff712b786": "Approve one start in the next 24 hours with the selected model and effort",
+  "a71dbfe78544267d": ["Usuń ", ["title"]],
+  "52ecdc2169f64c2d": [
+    "Effort · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "03cbedb7ee587e5b": [
+    "Review · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "735e8bcc17a5bb90": [
+    "~",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "% quota"
+  ],
+  "a11b64718a056671": "Edit prompt",
+  "f6c3aab6f0aed8b2": "Kick off",
+  "ad6730ae5bfe173b": "Cancel auto-start",
+  "4fc630d6b2bf647f": "Restore",
+  "f1e5c1be1ac92361": "Zatwierdź",
+  "8842f18a6db859fc": "Defer",
+  "3525c920f5be713b": "Auto-start",
+  "ba8a6ea92f0492d1": "Task prompt",
+  "5af099881321f13f": "Acceptance criteria, owned paths and review instructions are added automatically.",
+  "8a77c4fda233803e": "Task already started. Copy your edits before closing.",
+  "f2797f46573b3cc1": "The saved prompt changed elsewhere. Copy your edits and reopen the editor.",
+  "179bf3210bd3903a": "Auto-start can use the previous prompt until you save. Saving keeps the original approval deadline.",
+  "6fd4259b4303cc55": "Reset to summary",
+  "512c5f1a156a62d8": "Save prompt",
+  "d30e1ba8aca5cbc1": [
+    "View PR to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "307ca3961f0c3598": [
+    "Auto-start on until",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "cab138b7e4bb01c5": "Approved · waiting for you to send Approved Queue",
+  "5ba6def500487512": "Deferred until later",
+  "6f680ec9059b0baf": "Approval expired",
+  "5e9bef56e77a5c72": [
+    "Review inbox · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "ae38e50f3542641f": [
+    "CPU ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "% · GPU ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " · RAM ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    "% ·",
+    " ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " GB free"
+  ],
+  "4ef923b5be6c0fc5": "No recent scheduler heartbeat",
+  "100565c34e72c7ac": [
+    "Last sample ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " · Free VRAM",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " MB · ",
+    {
+      "i": 3,
+      "v": "v"
+    }
+  ],
+  "fb48eedbeef293fb": "· Worker resumed",
+  "f36aaaa198cd18ca": "Unqueue",
+  "a7e8cce44a34f1a3": "Queue for approval",
+  "9edb8393b2c79eb1": [
+    "Approve ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "bbd15d46d04a046f": "Reopen for new worker",
+  "3d48463286fbfc72": [
+    "Request ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "b6d273a2c437ef4c": [
+    "Reserved ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " until ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
+  "32e3b027c678148e": "Playtest feedback · one requirement per line",
+  "a26c7390da20d1ff": "Regression found",
+  "1ef3b117e4bcc98b": "Reopen with these criteria",
+  "7c93b22e588eba27": "Save feedback & settings",
+  "6b909e9da257e41c": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " · ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " samples ·",
+    " ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    "% estimated · ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " min · ",
+    {
+      "i": 5,
+      "v": "v"
+    },
+    "% first pass ·",
+    " ",
+    {
+      "i": 6,
+      "v": "v"
+    },
+    " reviews · ",
+    {
+      "i": 7,
+      "v": "v"
+    },
+    "% defects"
+  ],
   "8ea93270a64cab1d": "Szukaj w zawartości projektu…",
   "3a69e037cacc240b": ["Szukaj w zawartości plików w ", ["project"]],
   "add8167a1410648f": "Rozróżniaj wielkość liter",
@@ -20034,9 +20290,7 @@
     " własnymi poleceniami. Działają one na maszynie tego środowiska z Twoimi uprawnieniami i wyłącznie po zatwierdzeniu tutaj: polecenie, którego tekst się zmieni, wymaga ponownego zatwierdzenia."
   ],
   "8e73b883d41d4102": "Wył.",
-  "f6a91589456cca50": "Zatwierdzone",
   "c92657bb7f2293ff": "Wymaga zatwierdzenia",
-  "f1e5c1be1ac92361": "Zatwierdź",
   "fcb5f3c4d4753326": "To połączenie nie może zatwierdzać poleceń. Użyj klienta, który może korzystać z terminala.",
   "e134599f9e75ef5e": "Odcień koloru akcentu",
   "340fc68974240080": "Niestandardowy kolor akcentu (hex)",

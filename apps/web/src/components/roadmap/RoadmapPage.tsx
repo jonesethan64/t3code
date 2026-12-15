@@ -1,3 +1,8 @@
+import { TaskActions, selectionKey, type RunSettings } from "./TaskActions";
+import { RoadmapBurndown } from "./RoadmapBurndown";
+import { startScope } from "@t3tools/shared/roadmap";
+import { holdReason, phaseOf, type Job } from "@t3tools/shared/roadmap";
+import { WorkflowPanel, ReviewInbox } from "./WorkflowPanel";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { executeAtomQuery, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -14,8 +19,8 @@ import {
   ClockIcon,
   CpuIcon,
   FolderIcon,
-  MessageSquarePlusIcon,
-  PlayIcon,
+  ChartLineIcon,
+  ListChecksIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -51,6 +56,12 @@ import {
 } from "../WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import {
+  autoStartIssue,
+  formatPriority,
+  scheduled,
+  withStartDecision,
+  withTaskSettings,
+  withTriageDecision,
   ROADMAP_EFFORT_LABELS,
   ROADMAP_EFFORT_ORDER,
   ROADMAP_FILE_PATH,
@@ -62,9 +73,8 @@ import {
   isRoadmapModelKey,
   modelOptionsForEffort,
   nextTaskIdForDocument,
-  nextTaskStatus,
+  workerActivity,
   parseRoadmapDocument,
-  reconcileFinishedRoadmapTasks,
   serializeRoadmapDocument,
   type ProjectRoadmapDocument,
   type RoadmapEffortLevel,
@@ -72,6 +82,7 @@ import {
   type RoadmapModelKey,
   type RoadmapTask,
   type RoadmapTaskStatus,
+  type TriageDecision,
 } from "./roadmapDashboard.logic";
 import {
   DAY_OF_WEEK_ORDER,
@@ -96,7 +107,15 @@ import {
 } from "./roadmapResources.logic";
 import { RoadmapPmPane } from "./RoadmapPmPane";
 
-type StatusFilter = "active" | "todo" | "in-progress" | "done" | "all";
+type StatusFilter =
+  | "active"
+  | "approved"
+  | "todo"
+  | "in-progress"
+  | "deferred"
+  | "rejected"
+  | "done"
+  | "all";
 
 function projectKeyOf(project: EnvironmentProject): string {
   return `${project.environmentId}:${project.id}`;
@@ -114,9 +133,15 @@ export function RoadmapPage() {
   const projects = useProjects();
   const threadShells = useThreadShells();
   const handleNewThread = useNewThreadHandler();
-  const acknowledgedCompletionsRef = useRef<Map<string, string>>(new Map());
+  const snapshots = useRef(new WeakMap<ProjectRoadmapDocument, string | null>());
+  const generation = useRef(0);
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
 
+  const [view, setView] = useState<"tasks" | "burndown">("tasks");
+  const [selectedTasks, setSelectedTasks] = useState<ReadonlySet<string>>(new Set());
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [draftPaths, setDraftPaths] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const liveProjects = projects.filter((p) => p.archivedAt == null && p.title !== "No project");
   const projectsSignature = liveProjects.map((p) => `${p.environmentId}:${p.id}`).join("|");
@@ -182,6 +207,7 @@ export function RoadmapPage() {
 
   // Load <repo>/ROADMAP.json for every registered project via T3 server RPC.
   const loadRoadmaps = useEffectEvent(async (_signature: string, _tick: number) => {
+    const ticket = ++generation.current;
     if (liveProjects.length === 0) return;
     const entries = await Promise.all(
       liveProjects.map(async (project) => {
@@ -200,12 +226,18 @@ export function RoadmapPage() {
         );
         if (result._tag === "Success" && result.value.exists !== false && result.value.contents) {
           const parsed = parseRoadmapDocument(result.value.contents, project.title);
-          if (parsed) return [key, parsed] as const;
+          if (parsed) {
+            snapshots.current.set(parsed, result.value.contents);
+            return [key, parsed] as const;
+          }
         }
-        return [key, createEmptyRoadmapDocument(project.title)] as const;
+        const empty = createEmptyRoadmapDocument(project.title);
+        if (result._tag === "Success" && result.value.exists === false)
+          snapshots.current.set(empty, null);
+        return [key, empty] as const;
       }),
     );
-    setDocsByProject(Object.fromEntries(entries));
+    if (ticket === generation.current) setDocsByProject(Object.fromEntries(entries));
     setSyncing(false);
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads ROADMAP.json files from registered project workspaces on mount and explicit refresh
@@ -215,59 +247,160 @@ export function RoadmapPage() {
 
   const writeProjectDocument = async (
     project: EnvironmentProject,
-    nextDoc: ProjectRoadmapDocument,
+    nextDocOrTransform:
+      | ProjectRoadmapDocument
+      | ((latestDoc: ProjectRoadmapDocument) => ProjectRoadmapDocument | null),
+    startIdsInput: string[] = [],
   ) => {
     const key = projectKeyOf(project);
-    setDocsByProject((prev) => ({ ...prev, [key]: nextDoc }));
-    const result = await runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
-      environmentId: project.environmentId,
-      input: {
-        cwd: project.workspaceRoot,
-        relativePath: ROADMAP_FILE_PATH,
-        contents: serializeRoadmapDocument(nextDoc),
-      },
-    });
-    if (result._tag === "Failure") {
+    if (savingRef.current) return false;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const attemptWrite = async (
+        baseDoc: ProjectRoadmapDocument | undefined,
+        expectedRoadmap: string | null | undefined,
+      ) => {
+        if (!baseDoc || expectedRoadmap === undefined) return { ok: false as const, retry: true };
+        const nextDoc =
+          typeof nextDocOrTransform === "function"
+            ? nextDocOrTransform(baseDoc)
+            : nextDocOrTransform;
+        if (!nextDoc) return { ok: false as const, retry: false };
+        const startIds = [...startIdsInput];
+        const previous = baseDoc.milestones.flatMap((m) => m.tasks);
+        for (const m of nextDoc.milestones)
+          for (const t of m.tasks) {
+            const prior = previous.find((p) => p.id === t.id);
+            if (
+              t.startApproval &&
+              prior?.startApproval &&
+              t.startApproval.token === prior.startApproval.token &&
+              phaseOf(prior) === "queued" &&
+              (phaseOf(t) !== "queued" || startScope(prior) !== startScope(t))
+            ) {
+              delete t.startApproval;
+              delete t.queueReason;
+              if (!startIds.includes(t.id)) startIds.push(t.id);
+            }
+          }
+        const contents = serializeRoadmapDocument(nextDoc);
+        const result = await runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
+          environmentId: project.environmentId,
+          input: {
+            cwd: project.workspaceRoot,
+            relativePath: ROADMAP_FILE_PATH,
+            contents,
+            expectedRoadmap,
+            ...(startIds.length
+              ? {
+                  roadmapStarts: {
+                    ids: startIds,
+                    capacity: [
+                      pcSettings.capacity.cpu,
+                      pcSettings.capacity.gpu,
+                      pcSettings.capacity.ram,
+                    ] as const,
+                    windows:
+                      pcSettings.override === "auto"
+                        ? pcSettings.blocks
+                            .filter((b) => b.enabled)
+                            .map((b) => ({
+                              days: b.days,
+                              start: formatMinutesAsTime(b.startMinute),
+                              end: formatMinutesAsTime(b.endMinute),
+                              mode: b.mode,
+                            }))
+                        : pcSettings.override === "full"
+                          ? []
+                          : [
+                              {
+                                days: [0, 1, 2, 3, 4, 5, 6],
+                                start: "00:00",
+                                end: "00:00",
+                                mode: pcSettings.override,
+                              },
+                            ],
+                    quota: Object.fromEntries(
+                      Object.entries(ROADMAP_MODELS).map(([modelKey, spec]) => {
+                        const series = rankedPace.find((r) => r.driver === spec.driverKind);
+                        return [
+                          modelKey,
+                          series ? Math.max(series.safeTodayPercent, series.remainingPercent) : 100,
+                        ];
+                      }),
+                    ),
+                  },
+                }
+              : {}),
+          },
+        });
+        if (result._tag === "Success") {
+          generation.current++;
+          snapshots.current.set(nextDoc, contents);
+          setDocsByProject((prev) => ({ ...prev, [key]: nextDoc }));
+          return { ok: true as const, retry: false };
+        }
+        return { ok: false as const, retry: true };
+      };
+
+      const original = docsByProject[key];
+      const expectedRoadmap = original ? snapshots.current.get(original) : undefined;
+      const first = await attemptWrite(original, expectedRoadmap);
+      if (first.ok) return true;
+
+      // Auto-reconcile once if ROADMAP.json changed on disk (e.g. scheduler heartbeat or PM edit).
+      if (first.retry && typeof nextDocOrTransform === "function") {
+        const freshResult = await executeAtomQuery(
+          appAtomRegistry,
+          projectEnvironment.readFile({
+            environmentId: project.environmentId,
+            input: {
+              cwd: project.workspaceRoot,
+              relativePath: ROADMAP_FILE_PATH,
+              allowMissing: true,
+            },
+          }),
+          { refresh: true, reportFailure: false },
+        );
+        if (freshResult._tag === "Success") {
+          const freshRaw = freshResult.value.exists !== false ? freshResult.value.contents : null;
+          const freshDoc = freshRaw
+            ? parseRoadmapDocument(freshRaw, project.title)
+            : createEmptyRoadmapDocument(project.title);
+          if (freshDoc) {
+            snapshots.current.set(freshDoc, freshRaw ?? null);
+            const second = await attemptWrite(freshDoc, freshRaw ?? null);
+            if (second.ok) return true;
+          }
+        }
+      }
+
       toastManager.add({
         type: "error",
-        title: gt`Could not save ROADMAP.json`,
+        title: gt`Save failed or roadmap changed. Refreshing the latest version.`,
       });
+      setSyncTick((t) => t + 1);
+      return false;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   };
-
-  // Automatically flip in-progress tasks to "done" when their linked worker thread finishes.
-  const reconcileCompletedWorkers = useEffectEvent(
-    (shells: typeof threadShells, docs: Readonly<Record<string, ProjectRoadmapDocument>>) => {
-      if (liveProjects.length === 0 || shells.length === 0) return;
-      const threadsById = new Map(shells.map((thread) => [String(thread.id), thread]));
-      for (const project of liveProjects) {
-        const key = projectKeyOf(project);
-        const doc = docs[key];
-        if (!doc) continue;
-        const { nextDoc, completedTasks } = reconcileFinishedRoadmapTasks({
-          doc,
-          threadsById,
-          acknowledgedTokens: acknowledgedCompletionsRef.current,
-          projectKey: key,
-        });
-        if (completedTasks.length === 0) continue;
-        for (const completed of completedTasks) {
-          acknowledgedCompletionsRef.current.set(`${key}:${completed.taskId}`, completed.token);
-        }
-        void writeProjectDocument(project, nextDoc);
-        const ids = completedTasks.map((item) => item.taskId).join(", ");
-        toastManager.add({
-          type: "success",
-          title: gt`Auto-completed ${ids}`,
-          description: gt`Worker finished. PC resource slot freed in ROADMAP.json.`,
-        });
-      }
-    },
-  );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs ROADMAP.json task completion from live T3 thread shells so PC resources free automatically
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- poll server-owned workflow state and resync on focus/visibility
   useEffect(() => {
-    reconcileCompletedWorkers(threadShells, docsByProject);
-  }, [threadShells, docsByProject]);
+    const resync = () => {
+      if (!document.hidden && !savingRef.current) setSyncTick((t) => t + 1);
+    };
+    const id = setInterval(resync, 5000);
+    window.addEventListener("focus", resync);
+    document.addEventListener("visibilitychange", resync);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener("focus", resync);
+      document.removeEventListener("visibilitychange", resync);
+    };
+  }, []);
 
   // Live Burndown pace advisor
   const burndownState = readBurndownProfilesState();
@@ -306,7 +439,10 @@ export function RoadmapPage() {
       title: draftTitle.trim(),
       summary: draftSummary.trim(),
       acceptance,
-      ownedPaths: [],
+      ownedPaths: draftPaths
+        .split(",")
+        .map((p) => p.trim())
+        .filter(Boolean),
       model: draftModel,
       effort: draftEffort,
       resourceProfile: draftResourceProfile,
@@ -332,85 +468,171 @@ export function RoadmapPage() {
             },
           ];
 
-    await writeProjectDocument(effectiveDraftProject, {
-      ...effectiveDraftDoc,
-      milestones: nextMilestones,
-    });
+    if (
+      !(await writeProjectDocument(effectiveDraftProject, {
+        ...effectiveDraftDoc,
+        milestones: nextMilestones,
+      }))
+    )
+      return;
+    setDraftPaths("");
     setDraftTitle("");
     setDraftSummary("");
     setDraftAcceptance("");
     setAddingTask(false);
   };
 
-  const handleCycleTaskStatus = async (
+  const changeTask = async (
     project: EnvironmentProject,
-    milestoneId: string,
-    taskId: string,
+    task: RoadmapTask,
+    change: (job: Job) => void,
   ) => {
-    const doc = docsByProject[projectKeyOf(project)];
-    if (!doc) return;
-    const nextDoc: ProjectRoadmapDocument = {
-      ...doc,
-      milestones: doc.milestones.map((milestone) =>
-        milestone.id === milestoneId
-          ? {
-              ...milestone,
-              tasks: milestone.tasks.map((task) =>
-                task.id === taskId ? { ...task, status: nextTaskStatus(task.status) } : task,
-              ),
-            }
-          : milestone,
-      ),
-    };
-    await writeProjectDocument(project, nextDoc);
+    await writeProjectDocument(project, (latestDoc) => ({
+      ...latestDoc,
+      milestones: latestDoc.milestones.map((m) => ({
+        ...m,
+        tasks: m.tasks.map((t) => {
+          if (t.id !== task.id) return t;
+          const copy = structuredClone(t);
+          change(copy);
+          return copy;
+        }),
+      })),
+    }));
   };
 
-  const handleUpdateTaskEffort = async (
+  const triageTask = async (
     project: EnvironmentProject,
-    milestoneId: string,
-    taskId: string,
-    effort: RoadmapEffortLevel,
+    task: RoadmapTask,
+    decision: TriageDecision,
   ) => {
-    const doc = docsByProject[projectKeyOf(project)];
-    if (!doc) return;
-    const nextDoc: ProjectRoadmapDocument = {
-      ...doc,
-      milestones: doc.milestones.map((milestone) =>
-        milestone.id === milestoneId
-          ? {
-              ...milestone,
-              tasks: milestone.tasks.map((task) =>
-                task.id === taskId ? { ...task, effort } : task,
-              ),
-            }
-          : milestone,
-      ),
-    };
-    await writeProjectDocument(project, nextDoc);
+    if (task.status !== "todo" || busy.includes(task)) return false;
+    const ok = await writeProjectDocument(
+      project,
+      (latestDoc) => ({
+        ...latestDoc,
+        milestones: latestDoc.milestones.map((m) => ({
+          ...m,
+          tasks: m.tasks.map((t) =>
+            t.id === task.id ? withTriageDecision(t, decision, Date.now()) : t,
+          ),
+        })),
+      }),
+      task.startApproval ? [task.id] : [],
+    );
+    if (ok) {
+      const label =
+        decision === "approved"
+          ? gt`Added to Approved Queue (click Send to auto-run)`
+          : decision === "deferred"
+            ? gt`Task deferred`
+            : decision === "rejected"
+              ? gt`Task rejected`
+              : gt`Task restored`;
+      toastManager.add({ type: "success", title: label });
+    }
+    return ok;
   };
 
-  const handleUpdateTaskResource = async (
+  const decideStarts = async (
     project: EnvironmentProject,
-    milestoneId: string,
-    taskId: string,
-    resourceProfile: ResourceProfile,
+    selected: RoadmapTask[],
+    approve: boolean,
   ) => {
     const doc = docsByProject[projectKeyOf(project)];
-    if (!doc) return;
-    const nextDoc: ProjectRoadmapDocument = {
-      ...doc,
-      milestones: doc.milestones.map((milestone) =>
-        milestone.id === milestoneId
-          ? {
-              ...milestone,
-              tasks: milestone.tasks.map((task) =>
-                task.id === taskId ? { ...task, resourceProfile } : task,
-              ),
-            }
-          : milestone,
-      ),
-    };
-    await writeProjectDocument(project, nextDoc);
+    if (
+      !doc ||
+      !selected.length ||
+      selected.some(
+        (t) => !jobs(project).includes(t) || (approve && (!!autoStartIssue(t) || busy.includes(t))),
+      )
+    )
+      return false;
+    const selectedIds = new Set(selected.map((t) => t.id));
+    const approvedAt = Date.now();
+    const ok = await writeProjectDocument(
+      project,
+      (latestDoc) => ({
+        ...latestDoc,
+        milestones: latestDoc.milestones.map((m) => ({
+          ...m,
+          tasks: m.tasks.map((t) => {
+            if (!selectedIds.has(t.id)) return t;
+            return withStartDecision(t, approve ? crypto.randomUUID() : null, approvedAt);
+          }),
+        })),
+      }),
+      [...selectedIds],
+    );
+    if (ok) setSelectedTasks(new Set());
+    if (ok)
+      toastManager.add({
+        type: "success",
+        title: approve ? gt`Approved queue sent to auto-run` : gt`Auto-start approval revoked`,
+      });
+    return ok;
+  };
+
+  const syncDecisionsToPm = (project: EnvironmentProject, doc: ProjectRoadmapDocument) => {
+    const allTasks = doc.milestones.flatMap((m) => m.tasks);
+    const approvedList = allTasks.filter((t) => phaseOf(t) === "approved").map((t) => t.id);
+    const deferredList = allTasks.filter((t) => phaseOf(t) === "deferred").map((t) => t.id);
+    const rejectedList = allTasks.filter((t) => phaseOf(t) === "rejected").map((t) => t.id);
+    const prioritized = allTasks
+      .filter((t) => (t.priority ?? 0) !== 0 && t.status === "todo")
+      .map((t) => `${t.id} (${formatPriority(t.priority)})`);
+    setSelectedProjectKey(projectKeyOf(project));
+    setShowPmPane(true);
+    setPendingPmPrompt(
+      [
+        `Sync with my latest dashboard triage for ${doc.projectName} (ROADMAP.json is already updated):`,
+        approvedList.length ? `- Approved queue: ${approvedList.join(", ")}` : null,
+        prioritized.length ? `- Priority overrides: ${prioritized.join(", ")}` : null,
+        deferredList.length ? `- Deferred: ${deferredList.join(", ")}` : null,
+        rejectedList.length ? `- Rejected (do not re-propose): ${rejectedList.join(", ")}` : null,
+        "Acknowledge in 3 lines and update pmMemory if any standing constraints changed.",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  };
+
+  const changeSettings = async (
+    project: EnvironmentProject,
+    task: RoadmapTask,
+    patch: RunSettings,
+  ) => {
+    if (task.status !== "todo" || busy.includes(task)) return false;
+    let updatedTask: RoadmapTask | null = null;
+    const ok = await writeProjectDocument(
+      project,
+      (latestDoc) => ({
+        ...latestDoc,
+        milestones: latestDoc.milestones.map((m) => ({
+          ...m,
+          tasks: m.tasks.map((t) => {
+            if (t.id !== task.id) return t;
+            updatedTask = withTaskSettings(t, patch, Date.now(), crypto.randomUUID());
+            return updatedTask;
+          }),
+        })),
+      }),
+      task.startApproval ? [task.id] : [],
+    );
+    if (ok && updatedTask && (updatedTask as RoadmapTask).startApproval) {
+      const savedTask = updatedTask as RoadmapTask;
+      toastManager.add({
+        type: "success",
+        title: gt`Auto-start settings updated`,
+        description:
+          ROADMAP_MODELS[savedTask.model].plainLabel +
+          " · " +
+          m(ROADMAP_EFFORT_LABELS[savedTask.effort]) +
+          " · " +
+          formatPriority(savedTask.priority),
+      });
+    }
+    return ok;
   };
 
   const handleDeleteTask = async (
@@ -419,7 +641,11 @@ export function RoadmapPage() {
     taskId: string,
   ) => {
     const doc = docsByProject[projectKeyOf(project)];
-    if (!doc) return;
+    if (
+      !doc ||
+      jobs(project).some((t) => t.id === taskId && (busy.includes(t) || phaseOf(t) === "queued"))
+    )
+      return;
     const nextDoc: ProjectRoadmapDocument = {
       ...doc,
       milestones: doc.milestones.map((milestone) =>
@@ -431,18 +657,20 @@ export function RoadmapPage() {
     await writeProjectDocument(project, nextDoc);
   };
 
-  const runningProfiles: ResourceProfile[] = [];
-  for (const project of liveProjects) {
-    const doc = docsByProject[projectKeyOf(project)];
-    if (!doc) continue;
-    for (const milestone of doc.milestones) {
-      for (const task of milestone.tasks) {
-        if (task.status === "in-progress") {
-          runningProfiles.push(task.resourceProfile);
-        }
-      }
-    }
-  }
+  const shellMap = new Map(threadShells.map((s) => [s.environmentId + ":" + s.id, s]));
+  const activity = (p: EnvironmentProject, t: RoadmapTask) => {
+    const find = (id?: string | null) => workerActivity(shellMap.get(p.environmentId + ":" + id));
+    const worker = find(t.linkedThreadId);
+    return worker === "active" || !t.reviewThreadId ? worker : find(t.reviewThreadId);
+  };
+  const jobs = (p: EnvironmentProject) =>
+    docsByProject[projectKeyOf(p)]?.milestones.flatMap((m) => m.tasks) ?? [];
+  const busy = liveProjects.flatMap((p) => jobs(p).filter((t) => activity(p, t) === "active"));
+  const runningProfiles = busy.map((t) =>
+    t.operation && t.reservedUntil && Date.parse(t.reservedUntil) > now
+      ? t.operation
+      : t.resourceProfile,
+  );
   const runningUsage = sumResourceUsage(runningProfiles);
   const nowDate = new Date(now);
   const activePcMode = resolveActivePcMode(pcSettings, nowDate);
@@ -490,10 +718,23 @@ export function RoadmapPage() {
     project: EnvironmentProject,
     milestone: RoadmapMilestone,
     task: RoadmapTask,
-    force = false,
   ) => {
     if (launchingId !== null) return;
-    if (!force && task.status !== "in-progress") {
+    const hold = holdReason(task, jobs(project), busy);
+    if (
+      savingRef.current ||
+      hold ||
+      busy.includes(task) ||
+      scheduled(task, Date.now()) ||
+      task.status !== "todo"
+    ) {
+      toastManager.add({
+        type: "warning",
+        title: hold ?? gt`Reopen this task before starting another worker`,
+      });
+      return;
+    }
+    {
       const admission = evaluateTaskAdmission({
         taskProfile: task.resourceProfile,
         runningUsage,
@@ -528,7 +769,7 @@ export function RoadmapPage() {
           { replaceOptions: true },
         );
         const key = projectKeyOf(project);
-        acknowledgedCompletionsRef.current.delete(`${key}:${task.id}`);
+
         const doc = docsByProject[key];
         if (doc) {
           const nextStatus: RoadmapTaskStatus =
@@ -541,14 +782,25 @@ export function RoadmapPage() {
                     ...m,
                     tasks: m.tasks.map((t) =>
                       t.id === task.id
-                        ? { ...t, status: nextStatus, linkedThreadId: created.threadId }
+                        ? {
+                            ...t,
+                            phase: "running" as const,
+                            startedAt: new Date().toISOString(),
+                            status: nextStatus,
+                            linkedThreadId: created.threadId,
+                          }
                         : t,
                     ),
                   }
                 : m,
             ),
           };
-          await writeProjectDocument(project, nextDoc);
+          if (!(await writeProjectDocument(project, nextDoc)))
+            toastManager.add({
+              type: "warning",
+              title: gt`Draft created without a task link`,
+              description: String(created.threadId),
+            });
         }
       }
     } finally {
@@ -574,9 +826,25 @@ export function RoadmapPage() {
   };
 
   const matchesTaskFilter = (task: RoadmapTask, projectName: string, milestoneTitle: string) => {
+    const phase = phaseOf(task);
     if (modelFilter !== "all" && task.model !== modelFilter) return false;
-    if (statusFilter === "active" && task.status === "done") return false;
-    if (statusFilter !== "all" && statusFilter !== "active" && task.status !== statusFilter) {
+    if (statusFilter === "active") {
+      if (
+        (task.status === "done" && !busy.includes(task)) ||
+        phase === "deferred" ||
+        phase === "rejected"
+      ) {
+        return false;
+      }
+    } else if (statusFilter === "approved") {
+      if (phase !== "approved") return false;
+    } else if (statusFilter === "deferred") {
+      if (phase !== "deferred") return false;
+    } else if (statusFilter === "rejected") {
+      if (phase !== "rejected") return false;
+    } else if (statusFilter === "todo") {
+      if (task.status !== "todo" || phase === "deferred" || phase === "rejected") return false;
+    } else if (statusFilter !== "all" && task.status !== statusFilter) {
       return false;
     }
     if (fitsBudgetOnly && task.status !== "in-progress") {
@@ -590,7 +858,7 @@ export function RoadmapPage() {
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       const hay =
-        `${task.id} ${task.title} ${task.summary} ${task.acceptance.join(" ")} ${projectName} ${milestoneTitle}`.toLowerCase();
+        `${task.id} ${task.title} ${task.summary} ${task.prompt ?? ""} ${task.acceptance.join(" ")} ${projectName} ${milestoneTitle}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -601,11 +869,12 @@ export function RoadmapPage() {
       const doc = docsByProject[projectKeyOf(project)];
       if (!doc) return acc;
       const counts = countDocumentTasks(doc);
+      const resumed = jobs(project).filter((t) => t.status === "done" && busy.includes(t)).length;
       return {
         total: acc.total + counts.total,
         todo: acc.todo + counts.todo,
-        inProgress: acc.inProgress + counts.inProgress,
-        done: acc.done + counts.done,
+        inProgress: acc.inProgress + counts.inProgress + resumed,
+        done: acc.done + counts.done - resumed,
       };
     },
     { total: 0, todo: 0, inProgress: 0, done: 0 },
@@ -614,8 +883,11 @@ export function RoadmapPage() {
   return (
     <AppRouteModal label={gt`Roadmap`}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="flex min-h-12 shrink-0 items-center gap-2 border-b ps-5 pe-2">
-          <WorkspaceBreadcrumb ariaLabel={gt`Roadmap breadcrumb`} className="min-w-0">
+        <header className="flex min-h-12 flex-wrap shrink-0 items-center gap-2 border-b ps-4 pe-2 py-2">
+          <WorkspaceBreadcrumb
+            ariaLabel={gt`Roadmap breadcrumb`}
+            className="hidden min-w-0 xl:flex"
+          >
             <WorkspaceBreadcrumbItem>
               <h1>
                 <T>Roadmap</T>
@@ -625,14 +897,37 @@ export function RoadmapPage() {
             <WorkspaceBreadcrumbItem current>
               <span className="text-xs text-muted-foreground tabular-nums">
                 <T>
-                  <Var>{allTotals.inProgress}</Var> active · <Var>{allTotals.todo}</Var> queued ·{" "}
+                  <Var>{allTotals.inProgress}</Var> active · <Var>{allTotals.todo}</Var> to do ·{" "}
                   <Var>{allTotals.done}</Var> done
                 </T>
               </span>
             </WorkspaceBreadcrumbItem>
           </WorkspaceBreadcrumb>
+          <ToggleGroup
+            aria-label={gt`Roadmap view`}
+            variant="segmented"
+            value={[view]}
+            onValueChange={(vals) => {
+              const v = vals[0];
+              if (v === "tasks" || v === "burndown") setView(v);
+            }}
+          >
+            <Toggle value="tasks">
+              <ListChecksIcon className="size-3.5" />
+              <T>Tasks</T>
+            </Toggle>
+            <Toggle value="burndown">
+              <ChartLineIcon className="size-3.5" />
+              <T>Burndown</T>
+            </Toggle>
+          </ToggleGroup>
 
-          <div className="ms-auto flex shrink-0 items-center gap-1.5">
+          <div
+            className={cn(
+              "ms-auto flex shrink-0 items-center gap-1.5",
+              view === "burndown" && "hidden",
+            )}
+          >
             <Button
               size="xs"
               variant={addingTask ? "secondary" : "default"}
@@ -663,7 +958,13 @@ export function RoadmapPage() {
         </header>
 
         {/* Split-Pane Body: Left Roadmap View + Right Embedded PM & Audit Agent */}
-        <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        {view === "burndown" && <RoadmapBurndown now={now} back={() => setView("tasks")} />}
+        <div
+          className={cn(
+            "flex min-h-0 flex-1 flex-col lg:flex-row",
+            view === "burndown" && "hidden",
+          )}
+        >
           <ScrollArea className="min-h-0 min-w-0 flex-1" observeContent>
             <WorkspacePageContainer width="wide">
               <div className="space-y-5">
@@ -887,20 +1188,6 @@ export function RoadmapPage() {
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          onClick={() =>
-                            void handleKickOff(
-                              blockedTaskNotice.project,
-                              blockedTaskNotice.milestone,
-                              blockedTaskNotice.task,
-                              true,
-                            )
-                          }
-                        >
-                          <T>Force kick off</T>
-                        </Button>
                         <Button
                           size="xs"
                           variant="ghost"
@@ -1558,6 +1845,13 @@ export function RoadmapPage() {
                       className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
                     />
 
+                    <input
+                      type="text"
+                      value={draftPaths}
+                      onChange={(e) => setDraftPaths(e.target.value)}
+                      placeholder={gt`Owned files or folders for auto-start (comma separated)`}
+                      className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs"
+                    />
                     <textarea
                       rows={2}
                       value={draftAcceptance}
@@ -1602,11 +1896,20 @@ export function RoadmapPage() {
                       <Toggle value="active">
                         <T>Active</T>
                       </Toggle>
+                      <Toggle value="approved">
+                        <T>Approved</T>
+                      </Toggle>
                       <Toggle value="todo">
                         <T>Queued</T>
                       </Toggle>
                       <Toggle value="in-progress">
                         <T>Running</T>
+                      </Toggle>
+                      <Toggle value="deferred">
+                        <T>Deferred</T>
+                      </Toggle>
+                      <Toggle value="rejected">
+                        <T>Rejected</T>
                       </Toggle>
                       <Toggle value="done">
                         <T>Done</T>
@@ -1663,36 +1966,190 @@ export function RoadmapPage() {
                     const pKey = projectKeyOf(project);
                     const doc = docsByProject[pKey];
                     if (!doc) return null;
-
+                    const candidates = doc.milestones
+                      .filter((m) => !collapsedMilestones.has(pKey + ":" + m.id))
+                      .flatMap((m) =>
+                        m.tasks.filter(
+                          (t) =>
+                            t.status === "todo" &&
+                            !busy.includes(t) &&
+                            matchesTaskFilter(t, doc.projectName, m.title),
+                        ),
+                      );
+                    const eligible = candidates.filter(
+                      (t) => !scheduled(t, now) && !autoStartIssue(t),
+                    );
+                    const chosen = candidates.filter((t) =>
+                      selectedTasks.has(selectionKey(pKey, t)),
+                    );
+                    const approving = chosen.filter(
+                      (t) => !scheduled(t, now) && !autoStartIssue(t),
+                    );
+                    const revoking = chosen.filter((t) => scheduled(t, now));
+                    const stagedApproved = jobs(project)
+                      .filter(
+                        (t) =>
+                          phaseOf(t) === "approved" &&
+                          !scheduled(t, now) &&
+                          !busy.includes(t) &&
+                          !autoStartIssue(t),
+                      )
+                      .toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
                     return (
                       <section key={pKey} className="space-y-3">
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-baseline justify-between gap-2">
-                            <h2 className="text-sm font-semibold text-foreground">
-                              {doc.projectName}
-                            </h2>
-                            {doc.lastAuditNote ? (
-                              <span className="text-3xs text-muted-foreground">
-                                {doc.lastAuditNote}
-                              </span>
-                            ) : null}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h2 className="text-base font-semibold">{doc.projectName}</h2>
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                            <span>
+                              <T>
+                                <Var>{stagedApproved.length}</Var> approved ·{" "}
+                                <Var>{jobs(project).filter((t) => scheduled(t, now)).length}</Var>{" "}
+                                auto-queued
+                              </T>
+                            </span>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => syncDecisionsToPm(project, doc)}
+                            >
+                              <BotIcon className="size-3" />
+                              <T>Sync to PM</T>
+                            </Button>
                           </div>
-                          {doc.vision ? (
-                            <p className="text-xs text-muted-foreground">{doc.vision}</p>
-                          ) : null}
                         </div>
-
+                        {stagedApproved.length > 0 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-foreground/20 bg-card/60 px-3 py-2 text-xs">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="font-medium text-foreground">
+                                <T>
+                                  Approved Queue · <Var>{stagedApproved.length}</Var> ready to send
+                                </T>
+                              </div>
+                              <div className="truncate text-3xs text-muted-foreground">
+                                {stagedApproved
+                                  .map((t) => `${t.id} (${formatPriority(t.priority)})`)
+                                  .join(" · ")}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="default"
+                                disabled={saving}
+                                onClick={() => void decideStarts(project, stagedApproved, true)}
+                              >
+                                <T>
+                                  Send <Var>{stagedApproved.length}</Var> to auto-queue
+                                </T>
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                        <ReviewInbox
+                          doc={doc}
+                          activity={(t) => activity(project, t)}
+                          onSelect={(t) => {
+                            setSearchQuery(t.id);
+                            setStatusFilter("all");
+                            setModelFilter("all");
+                            setFitsBudgetOnly(false);
+                            setCollapsedMilestones(new Set());
+                          }}
+                        />
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          {candidates.length > 0 && (
+                            <>
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={!eligible.length || saving}
+                                onClick={() =>
+                                  setSelectedTasks(
+                                    new Set(eligible.map((t) => selectionKey(pKey, t))),
+                                  )
+                                }
+                              >
+                                <T>Select eligible</T>
+                              </Button>
+                              {chosen.length > 0 ? (
+                                <>
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    onClick={() => setSelectedTasks(new Set())}
+                                  >
+                                    <T>Clear</T>
+                                  </Button>
+                                  {approving.length > 0 && (
+                                    <Button
+                                      size="xs"
+                                      disabled={saving}
+                                      onClick={() => void decideStarts(project, approving, true)}
+                                    >
+                                      <T>
+                                        Auto-start <Var>{approving.length}</Var> selected
+                                      </T>
+                                    </Button>
+                                  )}
+                                  {revoking.length > 0 && (
+                                    <Button
+                                      variant="outline"
+                                      size="xs"
+                                      disabled={saving}
+                                      onClick={() => void decideStarts(project, revoking, false)}
+                                    >
+                                      <T>
+                                        Cancel <Var>{revoking.length}</Var> starts
+                                      </T>
+                                    </Button>
+                                  )}
+                                  <span className="text-muted-foreground">
+                                    {[...new Set(approving.map((t) => t.model))]
+                                      .map(
+                                        (model) =>
+                                          m(ROADMAP_MODELS[model].shortLabel) +
+                                          " ~" +
+                                          approving
+                                            .filter((t) => t.model === model)
+                                            .reduce((sum, t) => sum + t.estimatedQuotaPercent, 0) +
+                                          "%",
+                                      )
+                                      .join(" · ")}
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="text-muted-foreground">
+                                  <T>
+                                    Auto-start waits up to 24 hours for capacity. After independent
+                                    review it opens a PR to the remote default branch. No
+                                    auto-merge.
+                                  </T>
+                                </span>
+                              )}
+                            </>
+                          )}
+                          <details className="ms-auto text-muted-foreground">
+                            <summary className="cursor-pointer">
+                              <T>Project notes</T>
+                            </summary>
+                            <p>{doc.vision}</p>
+                            <p>{doc.lastAuditNote}</p>
+                          </details>
+                        </div>
                         <div className="space-y-3">
                           {doc.milestones.map((milestone) => {
                             const mKey = `${pKey}:${milestone.id}`;
                             const isCollapsed = collapsedMilestones.has(mKey);
-                            const mDone = milestone.tasks.filter((t) => t.status === "done").length;
+                            const mDone = milestone.tasks.filter(
+                              (t) => t.status === "done" && !busy.includes(t),
+                            ).length;
                             const mTotal = milestone.tasks.length;
                             const mPct = mTotal > 0 ? Math.round((mDone / mTotal) * 100) : 0;
-                            const visibleTasks = milestone.tasks.filter((t) =>
-                              matchesTaskFilter(t, doc.projectName, milestone.title),
-                            );
+                            const visibleTasks = milestone.tasks
+                              .filter((t) => matchesTaskFilter(t, doc.projectName, milestone.title))
+                              .toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
 
+                            if (!visibleTasks.length) return null;
                             return (
                               <div
                                 key={mKey}
@@ -1747,8 +2204,8 @@ export function RoadmapPage() {
                                       </div>
                                     ) : (
                                       visibleTasks.map((task) => {
-                                        const modelSpec = ROADMAP_MODELS[task.model];
-                                        const verifierSpec = ROADMAP_MODELS[task.verifier];
+                                        const checkKey = selectionKey(pKey, task);
+                                        const isChecked = selectedTasks.has(checkKey);
                                         const admission = evaluateTaskAdmission({
                                           taskProfile: task.resourceProfile,
                                           runningUsage,
@@ -1759,25 +2216,44 @@ export function RoadmapPage() {
                                             key={task.id}
                                             className={cn(
                                               "flex flex-col gap-2.5 px-4 py-3 transition-colors hover:bg-muted/20",
-                                              task.status === "done" && "opacity-60",
+                                              isChecked && "bg-muted/50",
+                                              scheduled(task, now) && "border-s-2 border-primary",
+                                              task.status === "done" &&
+                                                !busy.includes(task) &&
+                                                "opacity-60",
                                             )}
                                           >
-                                            <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                                            <div className="flex min-w-0 flex-col gap-2.5">
                                               <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                                                <button
-                                                  type="button"
-                                                  onClick={() =>
-                                                    void handleCycleTaskStatus(
-                                                      project,
-                                                      milestone.id,
-                                                      task.id,
-                                                    )
-                                                  }
-                                                  className="mt-0.5 shrink-0 cursor-pointer"
-                                                  aria-label={gt`Cycle status for ${{ title: task.title }}`}
-                                                >
-                                                  <StatusGlyph status={task.status} />
-                                                </button>
+                                                {task.status === "todo" && !busy.includes(task) ? (
+                                                  <input
+                                                    type="checkbox"
+                                                    aria-label={gt`Select ${{ title: task.title }}`}
+                                                    checked={isChecked}
+                                                    disabled={
+                                                      saving ||
+                                                      (!scheduled(task, now) &&
+                                                        !!autoStartIssue(task))
+                                                    }
+                                                    className="mt-1"
+                                                    onChange={() =>
+                                                      setSelectedTasks((prev) => {
+                                                        const n = new Set(prev);
+                                                        if (n.has(checkKey)) n.delete(checkKey);
+                                                        else n.add(checkKey);
+                                                        return n;
+                                                      })
+                                                    }
+                                                  />
+                                                ) : (
+                                                  <StatusGlyph
+                                                    status={
+                                                      busy.includes(task)
+                                                        ? "in-progress"
+                                                        : task.status
+                                                    }
+                                                  />
+                                                )}
                                                 <div className="min-w-0 flex-1 space-y-1">
                                                   <div className="flex flex-wrap items-center gap-2">
                                                     <span className="font-mono text-3xs font-medium text-muted-foreground">
@@ -1787,203 +2263,94 @@ export function RoadmapPage() {
                                                       {task.title}
                                                     </span>
                                                   </div>
-                                                  {task.summary ? (
-                                                    <p className="text-xs leading-relaxed text-muted-foreground">
-                                                      {task.summary}
+                                                  <WorkflowPanel
+                                                    all={jobs(project)}
+                                                    quota={Object.fromEntries(
+                                                      Object.entries(ROADMAP_MODELS).map(
+                                                        ([key, spec]) => [
+                                                          key,
+                                                          rankedPace.find(
+                                                            (r) => r.driver === spec.driverKind,
+                                                          )?.safeTodayPercent ?? 0,
+                                                        ],
+                                                      ),
+                                                    )}
+                                                    task={task}
+                                                    activity={activity(project, task)}
+                                                    hold={holdReason(task, jobs(project), busy)}
+                                                    change={(fn) => changeTask(project, task, fn)}
+                                                  />
+                                                  {task.prompt || task.summary ? (
+                                                    <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
+                                                      {task.prompt || task.summary}
                                                     </p>
                                                   ) : null}
-                                                  {task.acceptance.length > 0 ? (
-                                                    <ul className="space-y-0.5 pt-1 text-3xs text-muted-foreground">
-                                                      {task.acceptance.map((criterion) => (
-                                                        <li
-                                                          key={criterion}
-                                                          className="flex items-start gap-1.5"
-                                                        >
-                                                          <span className="mt-1 size-1 shrink-0 rounded-full bg-muted-foreground/60" />
-                                                          <span>{criterion}</span>
-                                                        </li>
-                                                      ))}
-                                                    </ul>
-                                                  ) : null}
-                                                  {task.ownedPaths.length > 0 ? (
-                                                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                                                      {task.ownedPaths.map((owned) => (
-                                                        <span
-                                                          key={owned}
-                                                          className="inline-flex items-center gap-1 rounded bg-muted/50 px-1.5 py-0.5 font-mono text-4xs text-muted-foreground"
-                                                        >
-                                                          <FolderIcon className="size-2.5" />
-                                                          {owned}
-                                                        </span>
-                                                      ))}
-                                                    </div>
-                                                  ) : null}
+                                                  {(task.acceptance.length > 0 ||
+                                                    task.ownedPaths.length > 0) && (
+                                                    <details className="text-xs">
+                                                      <summary className="cursor-pointer text-muted-foreground">
+                                                        <T>Acceptance criteria & files</T>
+                                                      </summary>
+                                                      {task.acceptance.length > 0 ? (
+                                                        <ul className="space-y-0.5 pt-1 text-3xs text-muted-foreground">
+                                                          {task.acceptance.map((criterion) => (
+                                                            <li
+                                                              key={criterion}
+                                                              className="flex items-start gap-1.5"
+                                                            >
+                                                              <span className="mt-1 size-1 shrink-0 rounded-full bg-muted-foreground/60" />
+                                                              <span>{criterion}</span>
+                                                            </li>
+                                                          ))}
+                                                        </ul>
+                                                      ) : null}
+                                                      {task.ownedPaths.length > 0 ? (
+                                                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                                          {task.ownedPaths.map((owned) => (
+                                                            <span
+                                                              key={owned}
+                                                              className="inline-flex items-center gap-1 rounded bg-muted/50 px-1.5 py-0.5 font-mono text-4xs text-muted-foreground"
+                                                            >
+                                                              <FolderIcon className="size-2.5" />
+                                                              {owned}
+                                                            </span>
+                                                          ))}
+                                                        </div>
+                                                      ) : null}
+                                                    </details>
+                                                  )}
                                                 </div>
                                               </div>
-
-                                              <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
-                                                <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card/60 px-2 py-0.5 text-3xs text-foreground">
-                                                  <span
-                                                    aria-hidden
-                                                    className="size-1.5 rounded-full"
-                                                    style={{ backgroundColor: modelSpec.color }}
-                                                  />
-                                                  <ProviderInstanceIcon
-                                                    driverKind={modelSpec.driverKind}
-                                                    displayName={m(modelSpec.shortLabel)}
-                                                    iconClassName="size-3"
-                                                  />
-                                                  <span>{m(modelSpec.shortLabel)}</span>
-                                                </span>
-                                                <Select
-                                                  value={task.effort}
-                                                  onValueChange={(value) => {
-                                                    if (
-                                                      value === "low" ||
-                                                      value === "medium" ||
-                                                      value === "high" ||
-                                                      value === "xhigh"
-                                                    ) {
-                                                      void handleUpdateTaskEffort(
-                                                        project,
-                                                        milestone.id,
-                                                        task.id,
-                                                        value,
-                                                      );
-                                                    }
-                                                  }}
-                                                >
-                                                  <SelectTrigger
-                                                    aria-label={gt`Effort level for ${{ title: task.title }}`}
-                                                    size="xs"
-                                                    variant="ghost"
-                                                    className="w-auto min-w-0"
-                                                  >
-                                                    <SelectValue>
-                                                      {m(ROADMAP_EFFORT_LABELS[task.effort])}
-                                                    </SelectValue>
-                                                  </SelectTrigger>
-                                                  <SelectPopup
-                                                    align="end"
-                                                    alignItemWithTrigger={false}
-                                                  >
-                                                    {ROADMAP_EFFORT_ORDER.map((level) => (
-                                                      <SelectItem key={level} value={level}>
-                                                        {m(ROADMAP_EFFORT_LABELS[level])}
-                                                      </SelectItem>
-                                                    ))}
-                                                  </SelectPopup>
-                                                </Select>
-                                                <Select
-                                                  value={task.resourceProfile}
-                                                  onValueChange={(value) => {
-                                                    if (isResourceProfile(value)) {
-                                                      void handleUpdateTaskResource(
-                                                        project,
-                                                        milestone.id,
-                                                        task.id,
-                                                        value,
-                                                      );
-                                                    }
-                                                  }}
-                                                >
-                                                  <SelectTrigger
-                                                    aria-label={gt`PC load for ${{ title: task.title }}`}
-                                                    size="xs"
-                                                    variant="ghost"
-                                                    className="w-auto min-w-0"
-                                                  >
-                                                    <SelectValue>
-                                                      <span className="inline-flex items-center gap-1.5">
-                                                        <span
-                                                          aria-hidden
-                                                          className="size-1.5 rounded-full"
-                                                          style={{
-                                                            backgroundColor:
-                                                              RESOURCE_PROFILE_META[
-                                                                task.resourceProfile
-                                                              ].color,
-                                                          }}
-                                                        />
-                                                        <span>
-                                                          {m(
-                                                            RESOURCE_PROFILE_META[
-                                                              task.resourceProfile
-                                                            ].shortLabel,
-                                                          )}
-                                                        </span>
-                                                      </span>
-                                                    </SelectValue>
-                                                  </SelectTrigger>
-                                                  <SelectPopup
-                                                    align="end"
-                                                    alignItemWithTrigger={false}
-                                                  >
-                                                    {RESOURCE_PROFILE_ORDER.map((profile) => (
-                                                      <SelectItem key={profile} value={profile}>
-                                                        {m(RESOURCE_PROFILE_META[profile].label)}
-                                                      </SelectItem>
-                                                    ))}
-                                                  </SelectPopup>
-                                                </Select>
-                                                <span className="text-3xs text-muted-foreground tabular-nums">
-                                                  ~{task.estimatedQuotaPercent}% ·{" "}
-                                                  {m(verifierSpec.shortLabel)}
-                                                </span>
-                                                <Button
-                                                  size="xs"
-                                                  variant="ghost"
-                                                  onClick={() =>
-                                                    handleAskPmAboutTask(project, task)
-                                                  }
-                                                  aria-label={gt`Ask PM about ${{ title: task.title }}`}
-                                                >
-                                                  <MessageSquarePlusIcon className="size-3" />
-                                                </Button>
-                                                <Button
-                                                  size="xs"
-                                                  variant={
-                                                    admission.allowed ||
-                                                    task.status === "in-progress"
-                                                      ? "secondary"
-                                                      : "outline"
-                                                  }
-                                                  disabled={launchingId !== null}
-                                                  onClick={() =>
-                                                    void handleKickOff(project, milestone, task)
-                                                  }
-                                                  aria-label={
-                                                    !admission.allowed &&
-                                                    task.status !== "in-progress" &&
-                                                    admission.reason
-                                                      ? admission.reason
-                                                      : gt`Kick off ${{ title: task.title }}`
-                                                  }
-                                                >
-                                                  <PlayIcon className="size-3" />
-                                                  {!admission.allowed &&
-                                                  task.status !== "in-progress" &&
-                                                  admission.shortReason ? (
-                                                    <span>{m(admission.shortReason)}</span>
-                                                  ) : (
-                                                    <T>Kick off</T>
-                                                  )}
-                                                </Button>
-                                                <Button
-                                                  size="icon-xs"
-                                                  variant="ghost"
-                                                  onClick={() =>
-                                                    void handleDeleteTask(
-                                                      project,
-                                                      milestone.id,
-                                                      task.id,
-                                                    )
-                                                  }
-                                                  aria-label={gt`Delete ${{ title: task.title }}`}
-                                                >
-                                                  <Trash2Icon className="size-3 text-muted-foreground" />
-                                                </Button>
-                                              </div>
+                                              <TaskActions
+                                                task={task}
+                                                now={now}
+                                                pending={saving || launchingId !== null}
+                                                live={busy.includes(task)}
+                                                hold={
+                                                  holdReason(task, jobs(project), busy) ??
+                                                  admission.reason
+                                                }
+                                                update={(patch) =>
+                                                  changeSettings(project, task, patch)
+                                                }
+                                                triage={(decision) =>
+                                                  void triageTask(project, task, decision)
+                                                }
+                                                decide={(approve) =>
+                                                  void decideStarts(project, [task], approve)
+                                                }
+                                                kickOff={() =>
+                                                  void handleKickOff(project, milestone, task)
+                                                }
+                                                ask={() => handleAskPmAboutTask(project, task)}
+                                                remove={() =>
+                                                  void handleDeleteTask(
+                                                    project,
+                                                    milestone.id,
+                                                    task.id,
+                                                  )
+                                                }
+                                              />
                                             </div>
                                           </div>
                                         );

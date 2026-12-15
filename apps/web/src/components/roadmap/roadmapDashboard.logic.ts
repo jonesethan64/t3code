@@ -1,3 +1,4 @@
+import { roadmapRoutes, startIssue, transition, type Workflow } from "@t3tools/shared/roadmap";
 /* oxlint-disable t3code/no-untranslated-copy -- model names and agent prompt text are protocol/prompt strings written to ROADMAP.json or sent to AI agents */
 import {
   threadFollowsConnection,
@@ -58,11 +59,9 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     label: msg("GPT-6.3 Astra"),
     shortLabel: msg("Astra 6.3"),
     plainLabel: "GPT-6.3 Astra",
-    instanceId: "codex",
-    model: "gpt-6.3-astra",
+    ...roadmapRoutes["astra"],
     driverKind: PROVIDER_PRESENTATION.codex.driverKind,
     color: PROVIDER_PRESENTATION.codex.color,
-    effortOptionId: "reasoningEffort",
     defaultEffort: "high",
   },
   gemini: {
@@ -70,11 +69,9 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     label: msg("Gemini 4 Neon"),
     shortLabel: msg("Gemini 4"),
     plainLabel: "Gemini 4 Neon",
-    instanceId: "antigravity",
-    model: "gemini-4-neon",
+    ...roadmapRoutes["gemini"],
     driverKind: PROVIDER_PRESENTATION.antigravity.driverKind,
     color: PROVIDER_PRESENTATION.antigravity.color,
-    effortOptionId: "thought_level",
     defaultEffort: "medium",
   },
   "claude-fable": {
@@ -82,11 +79,9 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     label: msg("Claude Fable 5.2"),
     shortLabel: msg("Fable 5.2"),
     plainLabel: "Claude Fable 5.2",
-    instanceId: "claudeAgent",
-    model: "claude-fable-5-2",
+    ...roadmapRoutes["claude-fable"],
     driverKind: PROVIDER_PRESENTATION.claude.driverKind,
     color: PROVIDER_PRESENTATION.claude.color,
-    effortOptionId: "effort",
     defaultEffort: "high",
   },
   "claude-opus": {
@@ -94,11 +89,9 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     label: msg("Claude Opus 5.5"),
     shortLabel: msg("Opus 5.5"),
     plainLabel: "Claude Opus 5.5",
-    instanceId: "claudeAgent",
-    model: "claude-opus-5-5",
+    ...roadmapRoutes["claude-opus"],
     driverKind: PROVIDER_PRESENTATION.claude.driverKind,
     color: PROVIDER_PRESENTATION.claude.color,
-    effortOptionId: "effort",
     defaultEffort: "high",
   },
   "claude-sonnet": {
@@ -106,11 +99,9 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     label: msg("Claude Sonnet 5.5"),
     shortLabel: msg("Sonnet 5.5"),
     plainLabel: "Claude Sonnet 5.5",
-    instanceId: "claudeAgent",
-    model: "claude-sonnet-5-5",
+    ...roadmapRoutes["claude-sonnet"],
     driverKind: PROVIDER_PRESENTATION.claude.driverKind,
     color: PROVIDER_PRESENTATION.claude.color,
-    effortOptionId: "effort",
     defaultEffort: "high",
   },
 };
@@ -138,7 +129,7 @@ export const ROADMAP_MODEL_ORDER: readonly RoadmapModelKey[] = [
   "claude-sonnet",
 ];
 
-export interface RoadmapTask {
+export interface RoadmapTask extends Workflow {
   readonly id: string;
   readonly title: string;
   readonly summary: string;
@@ -162,6 +153,15 @@ export interface RoadmapMilestone {
 }
 
 export interface ProjectRoadmapDocument {
+  readonly host?: {
+    cpu: number;
+    ram: number;
+    diskGB: number;
+    gpu: number | null;
+    vramMB: number | null;
+    processes: string[];
+    at: string;
+  };
   readonly version: 1;
   readonly projectName: string;
   readonly vision: string;
@@ -172,13 +172,6 @@ export interface ProjectRoadmapDocument {
   readonly milestones: readonly RoadmapMilestone[];
 }
 
-export interface StoredPmThreadRef {
-  readonly environmentId: string;
-  readonly threadId: string;
-  readonly projectId: string;
-}
-
-const PM_THREADS_STORAGE_KEY = "t3code:roadmap-pm-threads:v1";
 const PM_MODELS_STORAGE_KEY = "t3code:roadmap-pm-models:v1";
 const PM_EFFORTS_STORAGE_KEY = "t3code:roadmap-pm-efforts:v1";
 
@@ -277,6 +270,11 @@ export function parseRoadmapDocument(
   try {
     const parsed: unknown = JSON.parse(rawJson);
     if (typeof parsed !== "object" || parsed === null) return null;
+    if (
+      !Array.isArray((parsed as ProjectRoadmapDocument).milestones) ||
+      (parsed as ProjectRoadmapDocument).version !== 1
+    )
+      return null;
     const doc = parsed as {
       projectName?: unknown;
       vision?: unknown;
@@ -310,6 +308,12 @@ export function parseRoadmapDocument(
                 ? Math.max(1, Math.min(50, Math.round(t.estimatedQuotaPercent)))
                 : 8;
             tasks.push({
+              ...t,
+              ...(typeof t.prompt === "string"
+                ? { prompt: t.prompt.trim() }
+                : t.prompt !== undefined
+                  ? { prompt: "" }
+                  : {}),
               id:
                 typeof t.id === "string" && t.id.trim() ? t.id.trim() : `TASK-${tasks.length + 1}`,
               title: t.title.trim(),
@@ -335,6 +339,7 @@ export function parseRoadmapDocument(
           }
         }
         milestones.push({
+          ...rawMilestone,
           id:
             typeof m.id === "string" && m.id.trim()
               ? m.id.trim()
@@ -350,6 +355,7 @@ export function parseRoadmapDocument(
     }
     const pmMemory = stringList(doc.pmMemory).slice(0, 15);
     return {
+      ...parsed,
       version: 1,
       projectName:
         typeof doc.projectName === "string" && doc.projectName.trim()
@@ -373,48 +379,6 @@ export function parseRoadmapDocument(
 
 export function serializeRoadmapDocument(doc: ProjectRoadmapDocument): string {
   return `${JSON.stringify({ ...doc, updatedAt: new Date().toISOString() }, null, 2)}\n`;
-}
-
-export function readPmThreadMap(): Readonly<Record<string, StoredPmThreadRef>> {
-  try {
-    const raw = globalThis.localStorage?.getItem(PM_THREADS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null) return {};
-    const result: Record<string, StoredPmThreadRef> = {};
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value !== "object" || value === null) continue;
-      const ref = value as Partial<StoredPmThreadRef>;
-      if (
-        typeof ref.environmentId === "string" &&
-        typeof ref.threadId === "string" &&
-        typeof ref.projectId === "string"
-      ) {
-        result[key] = {
-          environmentId: ref.environmentId,
-          threadId: ref.threadId,
-          projectId: ref.projectId,
-        };
-      }
-    }
-    return result;
-  } catch {
-    return {};
-  }
-}
-
-export function savePmThreadMap(map: Readonly<Record<string, StoredPmThreadRef>>): void {
-  try {
-    globalThis.localStorage?.setItem(PM_THREADS_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    // Ignore storage quota or private-mode errors.
-  }
-}
-
-export function nextTaskStatus(status: RoadmapTaskStatus): RoadmapTaskStatus {
-  if (status === "todo") return "in-progress";
-  if (status === "in-progress") return "done";
-  return "todo";
 }
 
 export function nextTaskIdForDocument(doc: ProjectRoadmapDocument): string {
@@ -473,18 +437,21 @@ export function buildTaskKickoffPrompt(
     `Task ${task.id}: ${task.title}`,
     ...(milestoneTitle ? [`Milestone: ${milestoneTitle}`] : []),
     "",
-    `Summary: ${task.summary || task.title}`,
+    task.prompt || `Summary: ${task.summary || task.title}`,
     ...(task.acceptance.length > 0
       ? ["", "Acceptance criteria:", ...task.acceptance.map((item) => `- ${item}`)]
       : []),
     ...(task.ownedPaths.length > 0 ? ["", `Owned paths: ${task.ownedPaths.join(", ")}`] : []),
     "",
     "Operating loop:",
-    "1. Read docs/T3_OPERATING_LOOP.md and this repo's canonical plan/invariants before editing.",
+    "1. Before editing, resolve origin’s default branch with git ls-remote --symref origin HEAD. Fetch it and start from that remote tip on a clean dedicated worktree branch. Stop if this would overwrite work. Read docs/T3_OPERATING_LOOP.md and this repo's canonical plan/invariants before editing.",
     "2. Keep any new or refactored runtime files <= 800 LOC.",
     "3. Run the repo's saved T3 Project Scripts (build, suites, and visual smoke where applicable) and inspect fresh screenshots for visual changes.",
     `4. Before finishing, run a read-only cross-provider verification pass via delegate_task using ${verifier.plainLabel} (${verifier.instanceId} / ${verifier.model}).`,
-    `5. When finished, update task ${task.id}'s status to "done" in the main checkout's ROADMAP.json (${roadmapPath}) so the Roadmap dashboard frees its PC resource budget immediately (even if you are working in a git worktree).`,
+    "5. Leave " +
+      roadmapPath +
+      " unchanged. Commit and write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the path from git rev-parse --git-path t3-report.json. Use full HEAD and exact criteria. Attach test and visual evidence.",
+    "6. After passing tests and independent review of the final commit, check the diff contains only this task. Use pull_request_create targeting origin’s default branch and report the PR URL. Do not merge.",
   ];
   return lines.join("\n");
 }
@@ -504,81 +471,27 @@ export type RoadmapLinkedThreadState = Pick<
   | "hasPendingUserInput"
 >;
 
-/**
- * Returns a stable completion token when a linked worker thread has finished
- * (settled, archived, or completed its latest run with no active work/prompts),
- * or null while the thread is still draft/running/waiting/failed.
- */
-export function getLinkedThreadCompletionToken(
-  thread: RoadmapLinkedThreadState | null | undefined,
-): string | null {
-  if (!thread) return null;
-  if (thread.archivedAt !== null) {
-    return `archived:${thread.archivedAt}`;
-  }
-  if (thread.settledAt !== null && thread.settledOverride !== "active") {
-    return `settled:${thread.settledAt}`;
-  }
+export function workerActivity(thread: RoadmapLinkedThreadState | null | undefined) {
+  if (!thread) return "missing";
   if (
-    thread.latestRun !== null &&
-    thread.latestRun.status === "completed" &&
-    !threadFollowsConnection(thread) &&
-    thread.remoteWorking !== true &&
-    (thread.runningSubagentCount ?? 0) === 0 &&
-    !thread.hasPendingApprovals &&
-    !thread.hasPendingUserInput
-  ) {
-    return `run:${thread.latestRun.runId}`;
-  }
-  return null;
+    threadFollowsConnection(thread) ||
+    thread.remoteWorking ||
+    (thread.runningSubagentCount ?? 0) > 0 ||
+    thread.pendingBackgroundTasks?.length ||
+    ["running", "queued", "starting", "preparing"].includes(thread.latestRun?.status ?? "")
+  )
+    return "active";
+  if (
+    thread.hasPendingApprovals ||
+    thread.hasPendingUserInput ||
+    thread.latestRun?.status === "waiting"
+  )
+    return "waiting";
+  if (thread.archivedAt || thread.settledAt) return "closed";
+  return thread.latestRun?.status ?? "draft";
 }
 
-export interface ReconcileFinishedTasksResult {
-  readonly nextDoc: ProjectRoadmapDocument;
-  readonly completedTasks: readonly {
-    readonly taskId: string;
-    readonly taskTitle: string;
-    readonly token: string;
-  }[];
-}
-
-export function reconcileFinishedRoadmapTasks(input: {
-  readonly doc: ProjectRoadmapDocument;
-  readonly threadsById: ReadonlyMap<string, RoadmapLinkedThreadState>;
-  readonly acknowledgedTokens: ReadonlyMap<string, string>;
-  readonly projectKey: string;
-}): ReconcileFinishedTasksResult {
-  const completedTasks: {
-    readonly taskId: string;
-    readonly taskTitle: string;
-    readonly token: string;
-  }[] = [];
-
-  let changed = false;
-  const nextMilestones = input.doc.milestones.map((milestone) => {
-    let milestoneChanged = false;
-    const nextTasks = milestone.tasks.map((task) => {
-      if (task.status !== "in-progress" || !task.linkedThreadId) return task;
-      const thread = input.threadsById.get(task.linkedThreadId);
-      const token = getLinkedThreadCompletionToken(thread);
-      if (!token) return task;
-      const ackKey = `${input.projectKey}:${task.id}`;
-      if (input.acknowledgedTokens.get(ackKey) === token) return task;
-      milestoneChanged = true;
-      changed = true;
-      completedTasks.push({ taskId: task.id, taskTitle: task.title, token });
-      return { ...task, status: "done" as const };
-    });
-    return milestoneChanged ? { ...milestone, tasks: nextTasks } : milestone;
-  });
-
-  return {
-    nextDoc: changed ? { ...input.doc, milestones: nextMilestones } : input.doc,
-    completedTasks,
-  };
-}
-
-export type PmQuickAction = "audit" | "split-goal" | "plan-today" | "save-memory";
+export type PmQuickAction = "expand" | "audit" | "split-goal" | "plan-today" | "save-memory";
 
 export function buildPmLiveTelemetryHeader(input: {
   readonly paceSummary: readonly BurndownSeries[];
@@ -643,13 +556,13 @@ export function buildPmRolePrompt(input: {
       : `You are the dedicated Project Manager & Audit Agent for ${input.projectName}.`,
     "",
     "Your responsibilities:",
-    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-fable','claude-opus','claude-sonnet'], effort in ['low','medium','high','xhigh'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, status in ['todo','in-progress','done']).",
+    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-fable','claude-opus','claude-sonnet'], effort in ['low','medium','high','xhigh'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, priority offset from 0, phase in ['backlog','ready','approved','queued','running','done','deferred','rejected'], status in ['todo','in-progress','done']). Respect user triage decisions: NEVER re-propose tasks in phase 'rejected', leave 'deferred' tasks untouched unless asked, and never add startApproval yourself.",
     "2. Keep PM memory externalized and lean: store standing decisions, rejected ideas, and current focus in ROADMAP.json's pmMemory[] array (max 12 concise bullets, overwrite rather than append) and record lastAuditedSha so fresh PM threads inherit full consistency without chat bloat.",
     "3. Keep audits incremental and read-lean: read ROADMAP.json first, run git log --stat <lastAuditedSha>..HEAD (or last 10 commits if unset) instead of scanning the entire repo, never paste full ROADMAP.json in replies (give a 3-5 line summary), and delegate heavy multi-file deep dives to a read-only subagent.",
     "4. Suggest an appropriate effort level ('low', 'medium', 'high', or 'xhigh') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = Unity build/smoke, 'heavy' = UE 5.8 cook/Lumen GPU/Blender/soak) for every task.",
     "5. Respect the PC Resource Budget & Schedule below: NEVER launch heavy or medium tasks during 'light-only' windows or when CPU/GPU/RAM budget would overflow, and NEVER launch any tasks during 'exclusive' windows.",
     "6. Route tasks by Burndown pacing bias: Astra 6.3 (front-load heavy systems/cars/physics), Gemini 4 Neon (balanced wave/content/QA), Claude Fable 5.2 (heavyweight creative/feel/design/architecture & rapid Claude surplus burn-down), Claude Opus/Sonnet 5.5 (even-spread UI/shaders/feel).",
-    "7. When the user explicitly asks you to kick off or launch worker threads, check the PC Resource Budget first, then use t3_thread_launch with workspaceStrategy worktree and the task's recommended model + effort, mark the task 'in-progress' and record its returned threadId in linkedThreadId in ROADMAP.json, and instruct the worker to flip its task status to 'done' in the main checkout's ROADMAP.json (by absolute path) upon completion.",
+    "7. Queue proposed tasks via phase queued and status todo. Include dependsOn, conflicts, locks, category and priority. Preserve existing approvals, linkedThreadId, evidence, phases and history. Never create startApproval, initiate t3_thread_launch or mark work done based on a completed turn. The dashboard controls approval and dispatch.",
     "",
     "Managed ROADMAP.json files:",
     ...repoLines,
@@ -664,15 +577,115 @@ export function buildPmRolePrompt(input: {
   ].join("\n");
 }
 
-export function quickActionInstruction(action: PmQuickAction, projectName: string): string {
+export function quickActionInstruction(
+  action: PmQuickAction,
+  projectName: string,
+  count = 20,
+): string {
   switch (action) {
     case "audit":
       return `Audit ${projectName}: read ROADMAP.json (including pmMemory and lastAuditedSha), inspect git commits since lastAuditedSha and active T3 threads, update task statuses, lastAuditNote, and lastAuditedSha directly in ROADMAP.json, and reply with a concise 5-line summary of changes or regressions.`;
+    case "expand":
+      return [
+        "Expand the development queue for " +
+          projectName +
+          ". Target " +
+          Math.max(5, Math.min(50, Math.floor(count))) +
+          " NEW tasks per project, across active milestones.",
+        "Read the project vision, PM memory, plans, recent commits, relevant source and tests. Check active threads. Compare to every existing task, including completed work. Do not duplicate, rename, replace or subdivide ongoing assignments.",
+        "Prioritise specific playable improvements, design gaps, performance regressions and missing tests. Give each task one independently testable outcome, exact ownedPaths, 2-4 measurable acceptance criteria, an estimate, priority, category, resourceProfile, model, effort and a different-provider verifier. Prefer independent tasks with non-overlapping ownership. Set dependsOn, conflicts and locks where needed. Check all IDs exist and dependencies are acyclic.",
+        "Append directly to the appropriate ROADMAP.json milestones using new unique IDs. Set status todo and phase queued. Never create startApproval or linkedThreadId, launch workers, or approve a task. Re-read before writing, preserve concurrent changes and validate the JSON. Stop short if you run out of evidence. Report added counts, independent work and bottlenecks per project.",
+      ].join("\n");
     case "split-goal":
       return `Review the active milestone goals in ${projectName}'s ROADMAP.json and propose or split any large tasks into crisp, parallel-safe worktree tasks with clear acceptance criteria, effort level, resourceProfile, and model assignments.`;
     case "plan-today":
-      return `Based on the Live Telemetry above, recommend the exact 2-3 parallel tasks I should kick off right now to stay on pace within the current PC resource budget, and ask if you should launch them via t3_thread_launch.`;
+      return "Rank the full queue against the milestone goals, unresolved dependencies, provider quotas and PC windows. Recommend a batch for approval and explain what can run concurrently. Leave authorization and launch to the dashboard.";
     case "save-memory":
       return `Save PM memory for ${projectName} before rolling over to a fresh thread: update ROADMAP.json with any new standing decisions, rejected ideas, or blockers in pmMemory (keep <= 12 concise bullets) and set lastAuditedSha to current git HEAD. Reply with a 3-line confirmation.`;
   }
+}
+
+export function scheduled(t: RoadmapTask, now: number) {
+  return (
+    t.status === "todo" &&
+    t.phase === "queued" &&
+    !!t.startApproval &&
+    Date.parse(t.startApproval.expiresAt) > now
+  );
+}
+export function autoStartIssue(t: RoadmapTask) {
+  return startIssue({ ...t, phase: "queued" });
+}
+export function withStartDecision(t: RoadmapTask, token: string | null, now: number): RoadmapTask {
+  const copy = structuredClone(t);
+  if (token) {
+    transition(copy, "queued", "Auto-start approved", new Date(now).toISOString());
+    copy.startApproval = {
+      token,
+      pullRequest: true,
+      expiresAt: new Date(now + 86400000).toISOString(),
+    };
+    delete copy.routeAutomatically;
+  } else delete copy.startApproval;
+  delete copy.queueReason;
+  return copy;
+}
+export type TriageDecision = "approved" | "deferred" | "rejected" | "ready";
+
+export function formatPriority(priority?: number): string {
+  const value = Math.round(priority ?? 0);
+  if (value > 0) return `+${value}`;
+  if (value < 0) return `${value}`;
+  return "P0";
+}
+
+export function withTriageDecision(
+  t: RoadmapTask,
+  decision: TriageDecision,
+  now: number,
+): RoadmapTask {
+  const copy = structuredClone(t);
+  delete copy.startApproval;
+  delete copy.queueReason;
+  const note =
+    decision === "approved"
+      ? "Approved for queue (awaiting send)"
+      : decision === "deferred"
+        ? "Deferred by user"
+        : decision === "rejected"
+          ? "Rejected by user"
+          : "Restored to backlog";
+  transition(copy, decision, note, new Date(now).toISOString());
+  return copy;
+}
+
+export function withTaskSettings(
+  t: RoadmapTask,
+  patch: Partial<
+    Pick<RoadmapTask, "model" | "verifier" | "effort" | "resourceProfile" | "prompt" | "priority">
+  >,
+  now: number,
+  token: string,
+): RoadmapTask {
+  const next = { ...t, ...patch };
+  if (!next.prompt?.trim() || next.prompt.trim() === (t.summary || t.title)) delete next.prompt;
+  else next.prompt = next.prompt.trim();
+  if (typeof next.priority === "number") {
+    const clamped = Math.max(-5, Math.min(5, Math.round(next.priority)));
+    if (clamped === 0) delete next.priority;
+    else next.priority = clamped;
+  }
+  if (roadmapRoutes[next.model].instanceId === roadmapRoutes[next.verifier].instanceId) {
+    next.verifier =
+      roadmapRoutes[t.model].instanceId !== roadmapRoutes[next.model].instanceId
+        ? t.model
+        : next.model === "astra"
+          ? "gemini"
+          : "astra";
+  }
+  delete next.routeAutomatically;
+  delete next.queueReason;
+  if (scheduled(t, now) && t.startApproval) next.startApproval = { ...t.startApproval, token };
+  else delete next.startApproval;
+  return next;
 }

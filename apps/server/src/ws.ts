@@ -1,3 +1,4 @@
+import { approvalPath, registerStarts } from "./roadmapApprovals.ts";
 import {
   AgentToolsListError,
   GitCommandError,
@@ -4048,8 +4049,8 @@ export const layerWsRpc = (
                 }),
             ),
           ),
-        [WS_METHODS.projectsWriteFile]: (input) =>
-          workspaceFileSystem.writeFile(input).pipe(
+        [WS_METHODS.projectsWriteFile]: (input) => {
+          const write = workspaceFileSystem.writeFile(input).pipe(
             Effect.mapError(
               (cause) =>
                 new ProjectWriteFileError({
@@ -4059,7 +4060,61 @@ export const layerWsRpc = (
                   cause,
                 }),
             ),
-          ),
+          );
+          const starts = input.roadmapStarts;
+          if (!starts) return write;
+          return authorizeEffect(
+            AuthOrchestrationOperateScope,
+            Effect.gen(function* () {
+              if (
+                input.relativePath !== "ROADMAP.json" ||
+                !input.expectedRoadmap ||
+                !(yield* projectStore.listShells().pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProjectWriteFileError({
+                        cwd: input.cwd,
+                        relativePath: input.relativePath,
+                        failure: "operation_failed",
+                        cause,
+                      }),
+                  ),
+                )).some((p) => !p.archivedAt && p.workspaceRoot === input.cwd)
+              )
+                return yield* new ProjectWriteFileError({
+                  cwd: input.cwd,
+                  relativePath: input.relativePath,
+                  failure: "operation_failed",
+                  cause: "Expected a registered roadmap",
+                });
+              const previous = input.expectedRoadmap;
+              const result = yield* write;
+              yield* Effect.tryPromise({
+                try: () =>
+                  registerStarts(approvalPath(config.stateDir), input.cwd, input.contents, starts),
+                catch: (cause) =>
+                  new ProjectWriteFileError({
+                    cwd: input.cwd,
+                    relativePath: input.relativePath,
+                    failure: "operation_failed",
+                    cause,
+                  }),
+              }).pipe(
+                Effect.tapError(() =>
+                  workspaceFileSystem
+                    .writeFile({
+                      cwd: input.cwd,
+                      relativePath: input.relativePath,
+                      expectedRoadmap: input.contents,
+                      contents: previous,
+                    })
+                    .pipe(Effect.ignore),
+                ),
+              );
+              return result;
+            }),
+          );
+        },
         [WS_METHODS.projectsMutate]: (mutation) =>
           startup.enqueueCommand(mutateProject(mutation)).pipe(
             Effect.mapError(
