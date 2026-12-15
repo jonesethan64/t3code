@@ -123,7 +123,10 @@ it("edits scheduled settings without extending the start window", () => {
   expect(scheduled(staged, 106)).toBe(false);
   const bumped = withTaskSettings(changed, { priority: 2 }, 105, "fifth");
   expect(bumped.priority).toBe(2);
-  expect(formatPriority(bumped.priority)).toBe("+2");
+  expect(formatPriority(bumped.priority)).toBe("++");
+  expect(formatPriority(1)).toBe("+");
+  expect(formatPriority(-1)).toBe("-");
+  expect(formatPriority(-2)).toBe("--");
   expect(bumped.startApproval?.token).toBe("fifth");
   expect(withTriageDecision(ready, "deferred", 105).phase).toBe("deferred");
   expect(withTriageDecision(ready, "rejected", 105).phase).toBe("rejected");

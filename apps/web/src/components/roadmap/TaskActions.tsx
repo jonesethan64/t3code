@@ -15,8 +15,8 @@ import { Button } from "../ui/button";
 import { Select, SelectTrigger, SelectValue, SelectPopup, SelectItem } from "../ui/select";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import {
+  PRIORITY_LEVELS,
   autoStartIssue,
-  formatPriority,
   scheduled,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
@@ -216,28 +216,28 @@ export function TaskActions({
             </T>
           </span>
           {editable && (
-            <div className="inline-flex items-center rounded-md border border-border bg-background/60">
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={pending || currentPriority <= -5}
-                onClick={() => void update({ priority: currentPriority - 1 })}
-                aria-label={gt`Decrease priority for ${{ title: t.title }}`}
-              >
-                --
-              </Button>
-              <span className="px-1.5 font-mono text-3xs font-medium text-foreground tabular-nums">
-                {formatPriority(currentPriority)}
-              </span>
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={pending || currentPriority >= 5}
-                onClick={() => void update({ priority: currentPriority + 1 })}
-                aria-label={gt`Increase priority for ${{ title: t.title }}`}
-              >
-                ++
-              </Button>
+            <div
+              role="group"
+              aria-label={gt`Priority for ${{ title: t.title }}`}
+              className="inline-flex items-center rounded-md border border-border bg-background/60 p-0.5"
+            >
+              {PRIORITY_LEVELS.map((level) => {
+                const active = Math.max(-2, Math.min(2, currentPriority)) === level.value;
+                return (
+                  <Button
+                    key={level.value}
+                    size="xs"
+                    variant={active ? "secondary" : "ghost"}
+                    disabled={pending}
+                    onClick={() => {
+                      if (!active) void update({ priority: level.value });
+                    }}
+                    aria-label={gt`Set priority ${{ level: level.label }} for ${{ title: t.title }}`}
+                  >
+                    {level.label}
+                  </Button>
+                );
+              })}
             </div>
           )}
         </div>

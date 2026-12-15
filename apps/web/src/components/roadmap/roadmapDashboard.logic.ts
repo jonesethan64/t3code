@@ -632,10 +632,20 @@ export function withStartDecision(t: RoadmapTask, token: string | null, now: num
 }
 export type TriageDecision = "approved" | "deferred" | "rejected" | "ready";
 
+export const PRIORITY_LEVELS = [
+  { value: -2, label: "--" },
+  { value: -1, label: "-" },
+  { value: 0, label: "P0" },
+  { value: 1, label: "+" },
+  { value: 2, label: "++" },
+] as const;
+
 export function formatPriority(priority?: number): string {
   const value = Math.round(priority ?? 0);
-  if (value > 0) return `+${value}`;
-  if (value < 0) return `${value}`;
+  if (value >= 2) return "++";
+  if (value === 1) return "+";
+  if (value === -1) return "-";
+  if (value <= -2) return "--";
   return "P0";
 }
 
