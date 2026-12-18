@@ -44,8 +44,19 @@ export interface Report {
   quota?: number;
   reviews?: number;
 }
+export interface DesignDecision {
+  id: string;
+  question: string;
+  context?: string;
+  options?: string[];
+  recommendation?: string;
+  answer?: string;
+  answeredAt?: string;
+}
 export interface Workflow {
   prompt?: string;
+  source?: "playtest" | "discussion" | "pm" | "manual";
+  decisions?: DesignDecision[];
   startApproval?: { token: string; expiresAt: string; pullRequest?: boolean };
   pullRequest?: { url: string; commit: string; baseBranch: string };
   phase?: Phase;
@@ -54,6 +65,7 @@ export interface Workflow {
   requestedOperation?: Profile;
   routeAutomatically?: boolean;
   queueReason?: string;
+  queueOrder?: number;
   priority?: number;
   dependsOn?: string[];
   conflicts?: string[];
@@ -100,11 +112,22 @@ export function transition(t: Job, phase: Phase, note: string, at = new Date().t
   t.note = note;
   t.history = [...(t.history ?? []).slice(-39), { phase, note, at }];
 }
+export function openDecisions(t: Pick<Workflow, "decisions">): DesignDecision[] {
+  return (t.decisions ?? []).filter((d) => !d.answer?.trim());
+}
+export function resolvedDecisions(t: Pick<Workflow, "decisions">): DesignDecision[] {
+  return (t.decisions ?? []).filter((d) => Boolean(d.answer?.trim()));
+}
 export function evidenceIssue(t: Job, head: string) {
   const r = t.report;
   if (!r || !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(head) || r.commit !== head)
     return "Missing or outdated implementation report";
-  if (!Array.isArray(r.remainingIssues) || r.remainingIssues.length) return "Outstanding issues";
+  if (!Array.isArray(r.remainingIssues) || r.remainingIssues.length) {
+    const detail = Array.isArray(r.remainingIssues)
+      ? r.remainingIssues.slice(0, 2).join("; ").slice(0, 180)
+      : "";
+    return detail ? "Outstanding issues: " + detail : "Outstanding issues";
+  }
   if (
     !t.acceptance.length ||
     !Array.isArray(r.criteria) ||
@@ -206,6 +229,61 @@ export function recommendation(t: Job, all: readonly Job[], available: Record<st
     .toSorted((a, b) => b.score - a.score);
 }
 
+export interface QueueOrderContext {
+  readonly policyPriority?: number;
+  readonly targetDate?: string;
+  readonly paceDelta?: Readonly<Record<string, number>>;
+  readonly preferredModel?: string;
+  readonly now?: number;
+}
+export function queueDispatchScore(
+  t: Pick<Job, "model" | "priority" | "queueOrder">,
+  ctx: QueueOrderContext = {},
+): number {
+  const now = ctx.now ?? Date.now();
+  const days = ctx.targetDate ? (Date.parse(ctx.targetDate) - now) / 86400000 : 365;
+  const paceBoost =
+    ctx.paceDelta?.[t.model] !== undefined ? Math.round(ctx.paceDelta[t.model]! * 0.5) : 0;
+  const preferredBoost = ctx.preferredModel === t.model ? 50 : 0;
+  const priorityBoost = Math.round(t.priority ?? 0) * 100;
+  return (
+    (ctx.policyPriority ?? 1) * 100 +
+    priorityBoost +
+    preferredBoost +
+    paceBoost +
+    Math.max(0, 30 - days)
+  );
+}
+export function compareQueueItems(
+  a: {
+    task: Pick<Job, "id" | "model" | "priority" | "queueOrder">;
+    score: number;
+    stageRank?: number;
+  },
+  b: {
+    task: Pick<Job, "id" | "model" | "priority" | "queueOrder">;
+    score: number;
+    stageRank?: number;
+  },
+): number {
+  const ar = a.stageRank ?? 0;
+  const br = b.stageRank ?? 0;
+  if (ar !== br) return br - ar;
+  const ao =
+    typeof a.task.queueOrder === "number" && Number.isFinite(a.task.queueOrder)
+      ? a.task.queueOrder
+      : null;
+  const bo =
+    typeof b.task.queueOrder === "number" && Number.isFinite(b.task.queueOrder)
+      ? b.task.queueOrder
+      : null;
+  if (ao !== null && bo !== null && ao !== bo) return ao - bo;
+  if (ao !== null && bo === null) return -1;
+  if (ao === null && bo !== null) return 1;
+  if (b.score !== a.score) return b.score - a.score;
+  return a.task.id.localeCompare(b.task.id);
+}
+
 export function startScope(t: Job) {
   return JSON.stringify([
     t.id,
@@ -225,13 +303,17 @@ export function startScope(t: Job) {
     t.routeAutomatically ?? false,
     t.priority ?? 0,
     t.category ?? "",
-    // Preserve existing approval digests for tasks without a custom prompt.
+    // Preserve existing approval digests for tasks without a custom prompt or decisions.
     ...(t.prompt ? [t.prompt] : []),
+    ...(t.decisions?.length ? [t.decisions] : []),
   ]);
 }
 export function startIssue(t: Job) {
   if (t.status !== "todo" || phaseOf(t) !== "queued" || t.linkedThreadId)
     return "Queue an unstarted task";
+  const pendingDecisions = openDecisions(t).length;
+  if (pendingDecisions > 0)
+    return `Answer ${pendingDecisions} design ${pendingDecisions === 1 ? "decision" : "decisions"} first`;
   if (!t.acceptance.length) return "Add acceptance criteria";
   if (!t.ownedPaths.length) return "Add owned paths";
   if (t.model.split("-")[0] === t.verifier.split("-")[0])

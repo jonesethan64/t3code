@@ -1,17 +1,29 @@
+import { openDecisions } from "@t3tools/shared/roadmap";
 import { replacePm, visibleChats } from "./pmVisibility";
 import { describe, expect, it } from "vite-plus/test";
 import type { ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 
 import {
+  autoStartIssue,
+  buildPlaytestIngestPrompt,
   buildPmRolePrompt,
   buildTaskKickoffPrompt,
   countDocumentTasks,
   createEmptyRoadmapDocument,
+  inferTaskCategory,
+  isModelAbovePaceTarget,
+  orderQueueEntries,
+  quickActionInstruction,
+  reorderQueueList,
+  sortRoadmapTasks,
+  withDecisionAnswer,
+  withTaskSettings,
   workerActivity,
   nextTaskIdForDocument,
   parseRoadmapDocument,
   serializeRoadmapDocument,
   type RoadmapLinkedThreadState,
+  type RoadmapTask,
 } from "./roadmapDashboard.logic";
 
 describe("roadmapDashboard.logic", () => {
@@ -170,5 +182,165 @@ describe("PM sidebar preference", () => {
     expect(visibleChats(rows, rotated, false)).toEqual(rows.slice(3));
     expect(visibleChats(rows, rotated, true)).toBe(rows);
     expect(visibleChats(rows, {}, false)).toBe(rows);
+  });
+});
+
+describe("design decisions, playtest ingestion, sorting and pace gate", () => {
+  const baseTask: RoadmapTask = {
+    id: "GL-80",
+    title: "Counter hit flash timing",
+    summary: "Tune visual feedback on counter hits.",
+    acceptance: ["Visible at 60 FPS"],
+    ownedPaths: ["Assets/Scripts/Combat/"],
+    model: "claude-opus",
+    effort: "medium",
+    resourceProfile: "light",
+    verifier: "gemini",
+    estimatedQuotaPercent: 6,
+    status: "todo",
+    phase: "queued",
+    category: "feel",
+    decisions: [
+      {
+        id: "d-flash",
+        question: "What color should counter hit flashes use?",
+        options: ["Amber gold", "Crisp white"],
+        recommendation: "Amber gold",
+      },
+    ],
+  };
+
+  it("blocks auto-start while decisions are open and injects resolved answers into kickoff prompts", () => {
+    expect(openDecisions(baseTask)).toHaveLength(1);
+    expect(autoStartIssue(baseTask)).toContain("design decision");
+
+    const answered = withDecisionAnswer(baseTask, "d-flash", "Amber gold, 80ms fade", 12345);
+    expect(openDecisions(answered)).toHaveLength(0);
+    expect(autoStartIssue(answered)).toBeNull();
+    expect(buildTaskKickoffPrompt(answered)).toContain("Creative Direction (Owner Decisions):");
+    expect(buildTaskKickoffPrompt(answered)).toContain("Amber gold, 80ms fade");
+  });
+
+  it("builds playtest voice-note and voice-discussion prompts", () => {
+    const playtest = buildPlaytestIngestPrompt({
+      projectName: "Gloves",
+      notes: "Slip feels slightly tight on hooks",
+      autoApproveUnambiguous: true,
+    });
+    expect(playtest).toContain("source: 'playtest'");
+    expect(playtest).toContain("decisions[]");
+    expect(playtest).toContain("Slip feels slightly tight on hooks");
+
+    const discuss = quickActionInstruction("discuss", "Gloves");
+    expect(discuss).toContain("voice dictation");
+    expect(discuss).toContain("decisions[]");
+  });
+
+  it("orders tasks by smart, pace surplus, quota, and priority and checks pace gate", () => {
+    const { decisions: _dropDecisions, ...plainTask } = baseTask;
+    const { category: _dropCategory, ...uncategorizedTask } = plainTask;
+    const a: RoadmapTask = {
+      ...plainTask,
+      id: "GL-02",
+      model: "astra",
+      estimatedQuotaPercent: 14,
+      priority: 0,
+    };
+    const b: RoadmapTask = {
+      ...plainTask,
+      id: "GL-10",
+      model: "gemini",
+      estimatedQuotaPercent: 4,
+      priority: 2,
+    };
+    const c: RoadmapTask = {
+      ...baseTask,
+      id: "GL-05",
+      model: "claude-opus",
+      estimatedQuotaPercent: 8,
+      priority: 1,
+    };
+    const paceDelta = { astra: 18, gemini: -5, "claude-opus": 7 };
+
+    expect(isModelAbovePaceTarget("astra", paceDelta, true)).toBe(true);
+    expect(isModelAbovePaceTarget("gemini", paceDelta, true)).toBe(false);
+    expect(isModelAbovePaceTarget("gemini", paceDelta, false)).toBe(true);
+
+    // Smart surfaces open decisions first (c), then high priority (b), then remaining (a).
+    expect(sortRoadmapTasks([a, b, c], "smart", "desc", paceDelta).map((t) => t.id)).toEqual([
+      "GL-05",
+      "GL-10",
+      "GL-02",
+    ]);
+    // Pace surplus desc puts astra (+18) -> claude-opus (+7) -> gemini (-5).
+    expect(sortRoadmapTasks([a, b, c], "pace", "desc", paceDelta).map((t) => t.id)).toEqual([
+      "GL-02",
+      "GL-05",
+      "GL-10",
+    ]);
+    // Quota asc puts 4% -> 8% -> 14%.
+    expect(sortRoadmapTasks([a, b, c], "quota", "asc", paceDelta).map((t) => t.id)).toEqual([
+      "GL-10",
+      "GL-05",
+      "GL-02",
+    ]);
+    expect(inferTaskCategory(uncategorizedTask, "M1: Core Combat Feel")).toBe("core-combat");
+  });
+
+  it("orders queue entries matching server dispatch order, reorders lists, and updates prompts/settings cleanly", () => {
+    const { decisions: _dropDecisions, ...plainTask } = baseTask;
+    const now = Date.parse("2026-12-17T12:00:00.000Z");
+    const expiresAt = "2026-12-18T12:00:00.000Z";
+    const t1: RoadmapTask = {
+      ...plainTask,
+      id: "TB-01",
+      model: "astra",
+      priority: 0,
+      startApproval: { token: "11111111-1111-1111-1111-111111111111", expiresAt },
+    };
+    const t2: RoadmapTask = {
+      ...plainTask,
+      id: "TB-02",
+      model: "gemini",
+      priority: 2,
+      startApproval: { token: "22222222-2222-2222-2222-222222222222", expiresAt },
+    };
+    const t3: RoadmapTask = {
+      ...plainTask,
+      id: "TB-03",
+      model: "astra",
+      priority: -1,
+      queueOrder: 1,
+      startApproval: { token: "33333333-3333-3333-3333-333333333333", expiresAt },
+    };
+
+    const ordered = orderQueueEntries([{ task: t1 }, { task: t2 }, { task: t3 }], {
+      paceDeltaMap: { astra: 10, gemini: 0 },
+      preferredModel: "auto",
+      now,
+    });
+    // Manual queueOrder (TB-03) runs first, then highest priority (TB-02), then TB-01.
+    expect(ordered.map((e) => e.task.id)).toEqual(["TB-03", "TB-02", "TB-01"]);
+
+    expect(reorderQueueList(["a", "b", "c"], 2, 0)).toEqual(["c", "a", "b"]);
+    expect(reorderQueueList(["a", "b", "c"], 0, 2)).toEqual(["b", "c", "a"]);
+
+    const edited = withTaskSettings(
+      t1,
+      {
+        prompt: "Custom worker prompt",
+        priority: 2,
+        acceptance: ["Passes smoke test", "Zero warnings"],
+        ownedPaths: ["Assets/Scripts/"],
+      },
+      now,
+      "99999999-9999-9999-9999-999999999999",
+    );
+    expect(edited.prompt).toBe("Custom worker prompt");
+    expect(edited.priority).toBe(2);
+    expect(edited.acceptance).toEqual(["Passes smoke test", "Zero warnings"]);
+    expect(edited.ownedPaths).toEqual(["Assets/Scripts/"]);
+    expect(edited.startApproval?.token).toBe("99999999-9999-9999-9999-999999999999");
+    expect(edited.startApproval?.expiresAt).toBe(expiresAt);
   });
 });

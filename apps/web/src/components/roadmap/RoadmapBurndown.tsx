@@ -15,7 +15,7 @@ export function RoadmapBurndown({ now, back }: { now: number; back: () => void }
   const usage = useUsage(period, null, hidden);
   return (
     <ScrollArea className="min-h-0 min-w-0 flex-1" observeContent>
-      <WorkspacePageContainer width="wide">
+      <WorkspacePageContainer width="full">
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Button size="xs" variant="outline" onClick={back}>

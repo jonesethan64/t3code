@@ -71,14 +71,79 @@ function calendarPath(
   points: readonly CalendarBurndownPoint[],
   startAt: number,
   endAt: number,
+  smooth = false,
 ): string {
   const first = points[0];
   if (first === undefined) return "";
-  let path = `M${timestampToX(first.timestamp, startAt, endAt).toFixed(2)},${percentToY(first.remaining).toFixed(2)}`;
-  for (let index = 1; index < points.length; index += 1) {
-    const point = points[index];
-    if (point === undefined) continue;
-    path += ` L${timestampToX(point.timestamp, startAt, endAt).toFixed(2)},${percentToY(point.remaining).toFixed(2)}`;
+  const coords = points.map((p) => ({
+    x: timestampToX(p.timestamp, startAt, endAt),
+    y: percentToY(p.remaining),
+  }));
+  if (!smooth || coords.length <= 2) {
+    let path = `M${coords[0]!.x.toFixed(2)},${coords[0]!.y.toFixed(2)}`;
+    for (let index = 1; index < coords.length; index += 1) {
+      const pt = coords[index]!;
+      path += ` L${pt.x.toFixed(2)},${pt.y.toFixed(2)}`;
+    }
+    return path;
+  }
+
+  // Fritsch-Carlson monotone cubic Hermite spline (damped to 0.72) so the curve passes through
+  // every observed point, softens jagged elbows, and never overshoots 0..100% or reverses slope.
+  const n = coords.length;
+  const dx: number[] = [];
+  const secant: number[] = [];
+  for (let i = 0; i < n - 1; i += 1) {
+    const stepX = coords[i + 1]!.x - coords[i]!.x;
+    dx.push(stepX);
+    secant.push(stepX > 1e-4 ? (coords[i + 1]!.y - coords[i]!.y) / stepX : 0);
+  }
+  const m: number[] = new Array(n).fill(0);
+  m[0] = secant[0] ?? 0;
+  m[n - 1] = secant[n - 2] ?? 0;
+  for (let i = 1; i < n - 1; i += 1) {
+    const prev = secant[i - 1]!;
+    const next = secant[i]!;
+    if (prev === 0 || next === 0 || Math.sign(prev) !== Math.sign(next)) {
+      m[i] = 0;
+    } else {
+      m[i] = (prev + next) * 0.5;
+    }
+  }
+  for (let i = 0; i < n - 1; i += 1) {
+    const d = secant[i]!;
+    if (d === 0) {
+      m[i] = 0;
+      m[i + 1] = 0;
+      continue;
+    }
+    const alpha = m[i]! / d;
+    const beta = m[i + 1]! / d;
+    const sumSq = alpha * alpha + beta * beta;
+    if (sumSq > 9) {
+      const tau = 3 / Math.sqrt(sumSq);
+      m[i] = tau * alpha * d;
+      m[i + 1] = tau * beta * d;
+    }
+  }
+
+  const tension = 0.72;
+  let path = `M${coords[0]!.x.toFixed(2)},${coords[0]!.y.toFixed(2)}`;
+  for (let i = 0; i < n - 1; i += 1) {
+    const p0 = coords[i]!;
+    const p1 = coords[i + 1]!;
+    const h = dx[i]!;
+    if (h <= 1e-4) {
+      path += ` L${p1.x.toFixed(2)},${p1.y.toFixed(2)}`;
+      continue;
+    }
+    const s0 = m[i]! * tension + secant[i]! * (1 - tension);
+    const s1 = m[i + 1]! * tension + secant[i]! * (1 - tension);
+    const c1x = p0.x + h / 3;
+    const c1y = Math.max(PLOT_TOP, Math.min(VIEW_HEIGHT, p0.y + (s0 * h) / 3));
+    const c2x = p1.x - h / 3;
+    const c2y = Math.max(PLOT_TOP, Math.min(VIEW_HEIGHT, p1.y - (s1 * h) / 3));
+    path += ` C${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${p1.x.toFixed(2)},${p1.y.toFixed(2)}`;
   }
   return path;
 }
@@ -274,7 +339,7 @@ function BurndownCalendarChart({
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex gap-2">
-        <div aria-hidden className="relative h-64 w-10 shrink-0">
+        <div aria-hidden className="relative h-72 w-10 shrink-0 sm:h-80">
           {Y_TICKS.map((tick) => (
             <span
               key={tick}
@@ -288,7 +353,7 @@ function BurndownCalendarChart({
 
         <div
           ref={plotRef}
-          className="relative h-64 flex-1"
+          className="relative h-72 flex-1 sm:h-80"
           onMouseMove={handleMove}
           onMouseLeave={() => {
             hoverPositionRef.current = null;
@@ -354,7 +419,7 @@ function BurndownCalendarChart({
               ? series.map((item) => (
                   <path
                     key={`${item.id}:target`}
-                    d={calendarPath(item.targetPoints, startAt, endAt)}
+                    d={calendarPath(item.targetPoints, startAt, endAt, true)}
                     fill="none"
                     stroke={item.color}
                     strokeOpacity={isDimmed(item.id) ? 0.08 : 0.36}
@@ -369,7 +434,7 @@ function BurndownCalendarChart({
             {series.map((item) => (
               <path
                 key={`${item.id}:predicted`}
-                d={calendarPath(item.predictedPoints, startAt, endAt)}
+                d={calendarPath(item.predictedPoints, startAt, endAt, false)}
                 fill="none"
                 stroke={item.color}
                 strokeOpacity={isDimmed(item.id) ? 0.15 : 0.78}
@@ -379,11 +444,11 @@ function BurndownCalendarChart({
               />
             ))}
 
-            {/* Observed weekly burndown curves (solid) */}
+            {/* Observed weekly burndown curves (solid, gently monotone-smoothed) */}
             {series.map((item) => (
               <path
                 key={`${item.id}:actual`}
-                d={calendarPath(item.actualPoints, startAt, endAt)}
+                d={calendarPath(item.actualPoints, startAt, endAt, true)}
                 fill="none"
                 stroke={item.color}
                 strokeOpacity={isDimmed(item.id) ? 0.18 : 1}
@@ -899,7 +964,7 @@ export function UsageBurndownSection({
         </p>
         <p className="text-xs">
           <T>
-            Connect Codex, Claude Code, or Antigravity with weekly limits enabled to view predicted
+            Connect Codex, Claude, or Antigravity with weekly limits enabled to view predicted
             burndown and pacing bias.
           </T>
         </p>

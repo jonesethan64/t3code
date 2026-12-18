@@ -192,6 +192,11 @@ describe("usageBurndown.logic", () => {
       "claudeAgent:weekly",
       "antigravity:gemini-weekly",
     ]);
+    expect(timeline.visibleSeries.map((s) => s.shortLabel)).toEqual(["Claude", "Gemini"]);
+    expect(timeline.visibleSeries.map((s) => s.label)).toEqual([
+      "Claude · Weekly",
+      "Antigravity · Gemini",
+    ]);
     const nested = timeline.subLimitsByParent.get("claudeAgent:weekly") ?? [];
     expect(nested).toHaveLength(1);
     expect(nested[0]?.id).toBe("claudeAgent:weekly-fable");

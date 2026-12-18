@@ -33,7 +33,17 @@ import {
 } from "./roadmapResources.logic";
 
 export type RunSettings = Partial<
-  Pick<RoadmapTask, "model" | "verifier" | "effort" | "resourceProfile" | "prompt" | "priority">
+  Pick<
+    RoadmapTask,
+    | "model"
+    | "verifier"
+    | "effort"
+    | "resourceProfile"
+    | "prompt"
+    | "priority"
+    | "acceptance"
+    | "ownedPaths"
+  >
 >;
 export function selectionKey(project: string, t: RoadmapTask) {
   return JSON.stringify([project, startScope(t), t.startApproval?.token]);

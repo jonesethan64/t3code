@@ -6,6 +6,7 @@ import {
 } from "./roadmapPullRequest.ts";
 import { updateDelivery, consumeTicket, readLedger, ticketMatches } from "./roadmapApprovals.ts";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { join, isAbsolute } from "node:path";
 import { readFile } from "node:fs/promises";
 import {
@@ -17,9 +18,13 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
 } from "@t3tools/contracts";
 import {
+  compareQueueItems,
   evidenceIssue,
   holdReason,
+  openDecisions,
   phaseOf,
+  queueDispatchScore,
+  resolvedDecisions,
   roadmapRoute,
   transition,
   type Job,
@@ -35,6 +40,7 @@ type Document = {
   updatedAt: string;
   milestones: { tasks: Job[]; targetDate?: string }[];
   host?: Awaited<ReturnType<typeof telemetry>>;
+  queuePaused?: boolean;
 };
 const active = (s: Shell | null) =>
   !!s &&
@@ -44,6 +50,43 @@ const active = (s: Shell | null) =>
 async function reportFile(dir: string, name: string) {
   const file = await git(dir, "rev-parse", "--path-format=absolute", "--git-path", name);
   return JSON.parse(await readFile(file, "utf8"));
+}
+const TASK_COMMIT_PREFIX = /^([A-Z]{2,5}-\d+)(?:[:\s-]|$)/i;
+async function collectMergedCommits(root: string, target: string) {
+  const ref = await git(root, "rev-parse", "--verify", "refs/remotes/origin/" + target)
+    .then(() => "origin/" + target)
+    .catch(() => "refs/heads/" + target);
+  const byTask = new Map<string, string>();
+  const raw = await git(root, "log", "--no-merges", "-n100", "--format=%H\t%s", ref).catch(
+    () => "",
+  );
+  for (const line of raw.split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab <= 0) continue;
+    const sha = line.slice(0, tab).trim();
+    const subject = line.slice(tab + 1).trim();
+    const match = TASK_COMMIT_PREFIX.exec(subject);
+    if (match?.[1]) {
+      const id = match[1].toUpperCase();
+      if (!byTask.has(id)) byTask.set(id, sha);
+    }
+  }
+  return { ref, byTask };
+}
+async function isMergedOnTarget(
+  root: string,
+  merged: { ref: string; byTask: Map<string, string> },
+  t: Job,
+) {
+  const commit = t.report?.commit ?? t.reviewedCommit;
+  if (commit) {
+    const ancestor = await git(root, "merge-base", "--is-ancestor", commit, merged.ref).then(
+      () => true,
+      () => false,
+    );
+    if (ancestor) return commit;
+  }
+  return merged.byTask.get(t.id.toUpperCase()) ?? null;
 }
 export async function tick(
   configPath: string | undefined,
@@ -65,7 +108,12 @@ export async function tick(
   const busy: Job[] = [];
   const reservations: (() => void)[] = [];
   const flush: (() => Promise<void>)[] = [];
-  const queued: { task: Job; priority: number; run: () => Promise<void> }[] = [];
+  const queued: {
+    task: Job;
+    score: number;
+    stageRank: number;
+    run: () => Promise<void>;
+  }[] = [];
   const quota = { ...cfg.quota };
   const now = new Date().toISOString();
   const host = await sampleHost(roots[0]!.workspaceRoot);
@@ -103,6 +151,9 @@ export async function tick(
     };
     const before = JSON.stringify(doc);
     if (!doc.host || Date.parse(now) - Date.parse(doc.host.at) > 55000) doc.host = host;
+    if (cfg.paused) doc.queuePaused = true;
+    else delete doc.queuePaused;
+    const merged = await collectMergedCommits(root, policy.target);
     for (const m of doc.milestones)
       for (const t of m.tasks) {
         const get = async (id?: string | null) => {
@@ -121,6 +172,9 @@ export async function tick(
               receipt.id === t.id &&
               !!receipt.worker &&
               receipt.worker === t.linkedThreadId));
+        if (!cfg.paused && t.queueReason === "Queue paused") {
+          delete t.queueReason;
+        }
         const state = phaseOf(t);
         if (!configPath && !allowed && state !== "queued") {
           if (active(worker) || active(review)) busy.push(t);
@@ -178,6 +232,26 @@ export async function tick(
         )
           continue;
         if (
+          state !== "queued" &&
+          (state === "blocked" ||
+            !worker?.worktreePath ||
+            !existsSync(worker.worktreePath) ||
+            policy.mode === "manual") &&
+          (t.linkedThreadId || state === "blocked" || state === "ready to merge")
+        ) {
+          const mergedSha = await isMergedOnTarget(root, merged, t);
+          if (mergedSha) {
+            t.integratedCommit = mergedSha;
+            t.finishedAt = t.finishedAt ?? now;
+            transition(
+              t,
+              "done",
+              "Auto-reconciled: merged on " + merged.ref + " at " + mergedSha.slice(0, 10),
+            );
+            continue;
+          }
+        }
+        if (
           state === "blocked" &&
           (!worker || worker.status !== "completed" || !worker.worktreePath)
         )
@@ -185,6 +259,7 @@ export async function tick(
         if (
           state !== "queued" &&
           (!worker?.worktreePath ||
+            !existsSync(worker.worktreePath) ||
             worker.status !== "completed" ||
             worker.archivedAt ||
             worker.pendingRuntimeRequest)
@@ -193,7 +268,11 @@ export async function tick(
             transition(
               t,
               "blocked",
-              worker ? "Worker needs attention" : "Linked thread unavailable",
+              worker?.worktreePath && !existsSync(worker.worktreePath)
+                ? "Worktree removed before merge"
+                : worker
+                  ? "Worker needs attention"
+                  : "Linked thread unavailable",
             );
           continue;
         }
@@ -356,7 +435,8 @@ export async function tick(
                     throw Error("Missing integration policy");
                   queued.push({
                     task: t,
-                    priority: 100000,
+                    score: 100000,
+                    stageRank: 2,
                     run: async () => {
                       const reason = admission(cfg, host, busy, "heavy");
                       if (reason) {
@@ -428,28 +508,46 @@ export async function tick(
           t.queueReason = "Not enabled by host policy";
           continue;
         }
-        const days = m.targetDate ? (Date.parse(m.targetDate) - Date.now()) / 86400000 : 365;
+        const score = queueDispatchScore(t, {
+          policyPriority: policy.priority,
+          ...(m.targetDate ? { targetDate: m.targetDate } : {}),
+          ...(cfg.paceDelta ? { paceDelta: cfg.paceDelta } : {}),
+          ...(cfg.preferredModel ? { preferredModel: cfg.preferredModel } : {}),
+        });
         queued.push({
           task: t,
-          priority:
-            (verify ? 10000 : 0) +
-            policy.priority * 100 +
-            (t.priority ?? 0) +
-            Math.max(0, 30 - days),
+          score,
+          stageRank: verify ? 1 : 0,
           run: async () => {
+            if (cfg.paused) {
+              if (t.queueReason !== "Queue paused") {
+                t.queueReason = "Queue paused";
+                await save();
+              }
+              return;
+            }
             const reason =
               holdReason(t, local, busy) ?? admission(cfg, host, busy, t.resourceProfile);
             const model = verify ? t.verifier : t.model;
             const route = roadmapRoute(model);
+            const paceBlocked =
+              !verify &&
+              cfg.paceOnly === true &&
+              cfg.paceDelta !== undefined &&
+              (cfg.paceDelta[model] ?? 0) <= 0;
             const why =
               reason ??
-              (!model || !route || !(quota[model]! >= t.estimatedQuotaPercent)
-                ? "Quota or model unavailable"
-                : route.instanceId === roadmapRoute(verify ? t.model : t.verifier)?.instanceId
-                  ? "Choose independent providers"
-                  : !t.acceptance.length
-                    ? "Define acceptance criteria"
-                    : null);
+              (!verify && openDecisions(t).length > 0
+                ? "Awaiting design decision"
+                : paceBlocked
+                  ? "Waiting for positive pace delta vs target"
+                  : !model || !route || !(quota[model]! >= t.estimatedQuotaPercent)
+                    ? "Quota or model unavailable"
+                    : route.instanceId === roadmapRoute(verify ? t.model : t.verifier)?.instanceId
+                      ? "Choose independent providers"
+                      : !t.acceptance.length
+                        ? "Define acceptance criteria"
+                        : null);
             if (why || !route || !model) {
               if (t.queueReason !== why && why) {
                 t.queueReason = why;
@@ -484,6 +582,7 @@ export async function tick(
               t.startedAt = now;
 
               t.reviewBase = base;
+              delete t.queueOrder;
               delete t.report;
               delete t.reviewThreadId;
               delete t.reviewedCommit;
@@ -492,8 +591,14 @@ export async function tick(
             delete t.queueReason;
             transition(t, verify ? "verifying" : "running", "Reserved worker");
             await save();
+            const decisions = resolvedDecisions(t);
             const text =
               (t.prompt ? t.prompt + "\n\n" : "") +
+              (decisions.length > 0
+                ? "Creative Direction (Owner Decisions):\n" +
+                  decisions.map((d) => `- ${d.question} -> ${d.answer}`).join("\n") +
+                  "\n\n"
+                : "") +
               JSON.stringify({
                 id: t.id,
                 title: t.title,
@@ -553,7 +658,7 @@ export async function tick(
   for (const reserve of reservations) reserve();
   for (const write of flush) await write();
   if (!(Date.parse(cfg.expiresAt) > Date.now())) return;
-  for (const entry of queued.sort((a, b) => b.priority - a.priority)) {
+  for (const entry of queued.sort(compareQueueItems)) {
     await entry.run();
     if (!entry.task.queueReason) break;
   }

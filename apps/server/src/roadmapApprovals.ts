@@ -131,6 +131,7 @@ export async function registerStarts(
         .map((r) => r.id),
     };
     if (!projects[root].allowedTasks.length) delete projects[root];
+    const paused = settings.paused !== undefined ? settings.paused : prev?.config.paused;
     return {
       tickets,
       config: {
@@ -138,6 +139,10 @@ export async function registerStarts(
         capacity: [...settings.capacity],
         windows: settings.windows.map((w) => ({ ...w, days: [...w.days] })),
         quota: { ...settings.quota },
+        ...(settings.paceOnly !== undefined ? { paceOnly: settings.paceOnly } : {}),
+        ...(settings.paceDelta ? { paceDelta: { ...settings.paceDelta } } : {}),
+        ...(settings.preferredModel ? { preferredModel: settings.preferredModel } : {}),
+        ...(paused !== undefined ? { paused } : {}),
         expiresAt: expires,
       },
     };

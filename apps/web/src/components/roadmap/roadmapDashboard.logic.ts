@@ -1,4 +1,15 @@
-import { roadmapRoutes, startIssue, transition, type Workflow } from "@t3tools/shared/roadmap";
+import {
+  compareQueueItems,
+  openDecisions,
+  phaseOf,
+  queueDispatchScore,
+  resolvedDecisions,
+  roadmapRoutes,
+  startIssue,
+  transition,
+  type DesignDecision,
+  type Workflow,
+} from "@t3tools/shared/roadmap";
 /* oxlint-disable t3code/no-untranslated-copy -- model names and agent prompt text are protocol/prompt strings written to ROADMAP.json or sent to AI agents */
 import {
   threadFollowsConnection,
@@ -162,6 +173,7 @@ export interface ProjectRoadmapDocument {
     processes: string[];
     at: string;
   };
+  readonly queuePaused?: boolean | undefined;
   readonly version: 1;
   readonly projectName: string;
   readonly vision: string;
@@ -241,6 +253,32 @@ function isRoadmapEffortLevel(value: unknown): value is RoadmapEffortLevel {
   return value === "low" || value === "medium" || value === "high" || value === "xhigh";
 }
 
+function parseDecisions(raw: unknown): readonly DesignDecision[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list: DesignDecision[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (typeof item !== "object" || item === null) continue;
+    const d = item as Partial<DesignDecision>;
+    if (typeof d.question !== "string" || !d.question.trim()) continue;
+    const options = stringList(d.options);
+    list.push({
+      id: typeof d.id === "string" && d.id.trim() ? d.id.trim() : `d-${i + 1}`,
+      question: d.question.trim(),
+      ...(typeof d.context === "string" && d.context.trim() ? { context: d.context.trim() } : {}),
+      ...(options.length > 0 ? { options: [...options] } : {}),
+      ...(typeof d.recommendation === "string" && d.recommendation.trim()
+        ? { recommendation: d.recommendation.trim() }
+        : {}),
+      ...(typeof d.answer === "string" && d.answer.trim() ? { answer: d.answer.trim() } : {}),
+      ...(typeof d.answeredAt === "string" && d.answeredAt.trim()
+        ? { answeredAt: d.answeredAt.trim() }
+        : {}),
+    });
+  }
+  return list.length > 0 ? list : undefined;
+}
+
 function stringList(raw: unknown): readonly string[] {
   if (!Array.isArray(raw)) return [];
   return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
@@ -307,6 +345,7 @@ export function parseRoadmapDocument(
               Number.isFinite(t.estimatedQuotaPercent)
                 ? Math.max(1, Math.min(50, Math.round(t.estimatedQuotaPercent)))
                 : 8;
+            const decisions = parseDecisions(t.decisions);
             tasks.push({
               ...t,
               ...(typeof t.prompt === "string"
@@ -314,6 +353,7 @@ export function parseRoadmapDocument(
                 : t.prompt !== undefined
                   ? { prompt: "" }
                   : {}),
+              ...(decisions ? { decisions: [...decisions] } : {}),
               id:
                 typeof t.id === "string" && t.id.trim() ? t.id.trim() : `TASK-${tasks.length + 1}`,
               title: t.title.trim(),
@@ -433,11 +473,19 @@ export function buildTaskKickoffPrompt(
   const roadmapPath = workspaceRoot
     ? `${workspaceRoot.replace(/[\\/]+$/, "")}${workspaceRoot.includes("\\") ? "\\" : "/"}${ROADMAP_FILE_PATH}`
     : ROADMAP_FILE_PATH;
+  const resolved = resolvedDecisions(task);
   const lines = [
     `Task ${task.id}: ${task.title}`,
     ...(milestoneTitle ? [`Milestone: ${milestoneTitle}`] : []),
     "",
     task.prompt || `Summary: ${task.summary || task.title}`,
+    ...(resolved.length > 0
+      ? [
+          "",
+          "Creative Direction (Owner Decisions):",
+          ...resolved.map((d) => `- ${d.question} -> ${d.answer}`),
+        ]
+      : []),
     ...(task.acceptance.length > 0
       ? ["", "Acceptance criteria:", ...task.acceptance.map((item) => `- ${item}`)]
       : []),
@@ -491,7 +539,13 @@ export function workerActivity(thread: RoadmapLinkedThreadState | null | undefin
   return thread.latestRun?.status ?? "draft";
 }
 
-export type PmQuickAction = "expand" | "audit" | "split-goal" | "plan-today" | "save-memory";
+export type PmQuickAction =
+  | "discuss"
+  | "expand"
+  | "audit"
+  | "split-goal"
+  | "plan-today"
+  | "save-memory";
 
 export function buildPmLiveTelemetryHeader(input: {
   readonly paceSummary: readonly BurndownSeries[];
@@ -562,7 +616,7 @@ export function buildPmRolePrompt(input: {
     "4. Suggest an appropriate effort level ('low', 'medium', 'high', or 'xhigh') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = Unity build/smoke, 'heavy' = UE 5.8 cook/Lumen GPU/Blender/soak) for every task.",
     "5. Respect the PC Resource Budget & Schedule below: NEVER launch heavy or medium tasks during 'light-only' windows or when CPU/GPU/RAM budget would overflow, and NEVER launch any tasks during 'exclusive' windows.",
     "6. Route tasks by Burndown pacing bias: Astra 6.3 (front-load heavy systems/cars/physics), Gemini 4 Neon (balanced wave/content/QA), Claude Fable 5.2 (heavyweight creative/feel/design/architecture & rapid Claude surplus burn-down), Claude Opus/Sonnet 5.5 (even-spread UI/shaders/feel).",
-    "7. Queue proposed tasks via phase queued and status todo. Include dependsOn, conflicts, locks, category and priority. Preserve existing approvals, linkedThreadId, evidence, phases and history. Never create startApproval, initiate t3_thread_launch or mark work done based on a completed turn. The dashboard controls approval and dispatch.",
+    "7. Queue proposed tasks via phase queued and status todo. Include dependsOn, conflicts, locks, category, source ('playtest' | 'discussion' | 'pm') and priority. Whenever a task involves a genuine creative, feel, rule, or visual design choice, attach a decisions[] array of { id, question, context?, options?: string[], recommendation? } so the owner keeps full creative control before workers start. Preserve existing approvals, linkedThreadId, evidence, phases and history. Never create startApproval, initiate t3_thread_launch or mark work done based on a completed turn. The dashboard controls approval and dispatch.",
     "",
     "Managed ROADMAP.json files:",
     ...repoLines,
@@ -583,6 +637,13 @@ export function quickActionInstruction(
   count = 20,
 ): string {
   switch (action) {
+    case "discuss":
+      return [
+        `Start a voice-friendly creative design discussion for ${projectName}.`,
+        "Keep every reply concise and conversational (3-6 short lines, no giant JSON dumps or long tables) since I'm using voice dictation back and forth.",
+        "Ask 1-3 sharp creative questions at a time to help me shape features, feel, or priorities. Do NOT edit ROADMAP.json until I say to create the tasks (or ask you to log them); when you do create them, attach any remaining open creative choices in each task's decisions[] array.",
+        "Start by summarizing the current active focus in 2 lines and asking what I want to explore.",
+      ].join("\n");
     case "audit":
       return `Audit ${projectName}: read ROADMAP.json (including pmMemory and lastAuditedSha), inspect git commits since lastAuditedSha and active T3 threads, update task statuses, lastAuditNote, and lastAuditedSha directly in ROADMAP.json, and reply with a concise 5-line summary of changes or regressions.`;
     case "expand":
@@ -603,6 +664,287 @@ export function quickActionInstruction(
     case "save-memory":
       return `Save PM memory for ${projectName} before rolling over to a fresh thread: update ROADMAP.json with any new standing decisions, rejected ideas, or blockers in pmMemory (keep <= 12 concise bullets) and set lastAuditedSha to current git HEAD. Reply with a 3-line confirmation.`;
   }
+}
+
+export function buildPlaytestIngestPrompt(input: {
+  readonly projectName: string;
+  readonly notes: string;
+  readonly autoApproveUnambiguous: boolean;
+}): string {
+  return [
+    `Process my raw playtest voice notes for ${input.projectName} and turn them directly into crisp tasks in ROADMAP.json:`,
+    "",
+    "Playtest notes:",
+    input.notes.trim(),
+    "",
+    "Instructions:",
+    "1. Read ROADMAP.json (including pmMemory and existing tasks) and inspect only the relevant files needed to scope accurate ownedPaths and acceptance criteria.",
+    "2. Split the notes into distinct, non-overlapping tasks with source: 'playtest', clear short titles, category, ownedPaths, 2-4 testable acceptance criteria, model, effort, resourceProfile, verifier, and priority (+1 or +2 for high-impact playtest findings).",
+    "3. Maximize my creative control: for any task with an open feel, balance, rule, UI, or art-direction trade-off, DO NOT guess—attach 1-2 crisp items to that task's decisions[] array: { id, question, context, options: [2-4 short choices], recommendation }. Tasks with open decisions stay blocked from auto-start until I answer in the dashboard.",
+    input.autoApproveUnambiguous
+      ? "4. For purely unambiguous bugfixes or explicit tweaks with zero open decisions, set phase: 'approved' and status: 'todo' so they are ready for 1-click auto-queue. For tasks with open decisions, set phase: 'queued' and status: 'todo'."
+      : "4. Set phase: 'queued' and status: 'todo' on newly created tasks. Never add startApproval or launch workers yourself.",
+    "5. Also update pmMemory with a concise playtest summary bullet if helpful, then reply in 4-6 short lines listing created task IDs and which ones need my design decision.",
+  ].join("\n");
+}
+
+export function withDecisionAnswer(
+  t: RoadmapTask,
+  decisionId: string,
+  answer: string,
+  now: number,
+): RoadmapTask {
+  const copy = structuredClone(t);
+  const trimmed = answer.trim();
+  const at = new Date(now).toISOString();
+  copy.decisions = (copy.decisions ?? []).map((d) => {
+    if (d.id !== decisionId) return d;
+    if (!trimmed) {
+      const { answer: _a, answeredAt: _at, ...rest } = d;
+      return rest;
+    }
+    return { ...d, answer: trimmed, answeredAt: at };
+  });
+  return copy;
+}
+
+export interface RoadmapQueuePreferences {
+  readonly paceOnly: boolean;
+  readonly preferredModel: RoadmapModelKey | "auto";
+  readonly paused: boolean;
+}
+
+const QUEUE_PREFS_STORAGE_KEY = "t3code:roadmap-queue-prefs:v1";
+
+export function readQueuePreferences(): RoadmapQueuePreferences {
+  try {
+    const raw = globalThis.localStorage?.getItem(QUEUE_PREFS_STORAGE_KEY);
+    if (!raw) return { paceOnly: true, preferredModel: "auto", paused: false };
+    const parsed = JSON.parse(raw) as Partial<RoadmapQueuePreferences>;
+    return {
+      paceOnly: typeof parsed.paceOnly === "boolean" ? parsed.paceOnly : true,
+      preferredModel:
+        parsed.preferredModel === "auto" || isRoadmapModelKey(parsed.preferredModel)
+          ? parsed.preferredModel
+          : "auto",
+      paused: typeof parsed.paused === "boolean" ? parsed.paused : false,
+    };
+  } catch {
+    return { paceOnly: true, preferredModel: "auto", paused: false };
+  }
+}
+
+export function saveQueuePreferences(prefs: RoadmapQueuePreferences): void {
+  try {
+    globalThis.localStorage?.setItem(QUEUE_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+export function findPaceSeriesForModel(
+  modelKey: RoadmapModelKey,
+  allSeries: readonly BurndownSeries[],
+): BurndownSeries | undefined {
+  const spec = ROADMAP_MODELS[modelKey];
+  if (modelKey === "claude-fable") {
+    const fable = allSeries.find(
+      (s) =>
+        s.driver === spec.driverKind &&
+        `${s.id} ${s.label} ${s.windowLabel}`.toLowerCase().includes("fable"),
+    );
+    if (fable) return fable;
+  }
+  const visible = allSeries.find((s) => s.visible && s.driver === spec.driverKind);
+  if (visible) return visible;
+  return allSeries.find((s) => s.driver === spec.driverKind);
+}
+
+export function buildModelPaceDeltaMap(
+  allSeries: readonly BurndownSeries[],
+): Readonly<Record<RoadmapModelKey, number>> {
+  const result = {} as Record<RoadmapModelKey, number>;
+  for (const key of ROADMAP_MODEL_ORDER) {
+    const series = findPaceSeriesForModel(key, allSeries);
+    result[key] = series ? Math.round(series.biasDelta * 10) / 10 : 0;
+  }
+  return result;
+}
+
+export function isModelAbovePaceTarget(
+  modelKey: RoadmapModelKey,
+  paceDeltaMap: Readonly<Record<string, number>>,
+  hasLiveTelemetry = true,
+): boolean {
+  if (!hasLiveTelemetry) return true;
+  return (paceDeltaMap[modelKey] ?? 0) > 0;
+}
+
+export type TaskSortKey =
+  | "smart"
+  | "priority"
+  | "pace"
+  | "quota"
+  | "model"
+  | "category"
+  | "effort"
+  | "load"
+  | "status"
+  | "id"
+  | "title";
+
+export type TaskSortDirection = "asc" | "desc";
+
+export const TASK_SORT_OPTIONS: readonly { readonly key: TaskSortKey; readonly label: string }[] = [
+  { key: "smart", label: msg("Smart (Recommended)") },
+  { key: "priority", label: msg("Priority") },
+  { key: "pace", label: msg("Burn-down pace surplus") },
+  { key: "quota", label: msg("Quota cost") },
+  { key: "status", label: msg("Status / Phase") },
+  { key: "category", label: msg("Category") },
+  { key: "model", label: msg("Model") },
+  { key: "effort", label: msg("Effort") },
+  { key: "load", label: msg("PC Load") },
+  { key: "id", label: msg("Task ID") },
+  { key: "title", label: msg("Title") },
+];
+
+const EFFORT_RANK: Readonly<Record<RoadmapEffortLevel, number>> = {
+  low: 1,
+  medium: 2,
+  high: 3,
+  xhigh: 4,
+};
+
+const LOAD_RANK: Readonly<Record<ResourceProfile, number>> = {
+  light: 1,
+  medium: 2,
+  heavy: 3,
+};
+
+const PHASE_RANK: Readonly<Record<string, number>> = {
+  "ready to merge": 0,
+  blocked: 1,
+  "changes requested": 2,
+  running: 3,
+  verifying: 4,
+  approved: 5,
+  queued: 6,
+  ready: 7,
+  backlog: 8,
+  deferred: 9,
+  rejected: 10,
+  integrated: 11,
+  done: 12,
+};
+
+function naturalTaskNumber(id: string): number {
+  const match = id.match(/(\d+)$/);
+  return match?.[1] ? Number.parseInt(match[1], 10) : 0;
+}
+
+export function inferTaskCategory(task: RoadmapTask, milestoneTitle?: string): string {
+  const explicit = task.category?.trim();
+  if (explicit) return explicit;
+  if (milestoneTitle) {
+    const cleaned = milestoneTitle
+      .replace(/^M\d+(?:\.\d+)?\s*[:\-]\s*/i, "")
+      .split(/[(&,/]/)[0]
+      ?.trim()
+      .toLowerCase();
+    if (cleaned) {
+      const words = cleaned.split(/\s+/).slice(0, 2).join("-");
+      if (words.length >= 2) return words;
+    }
+  }
+  return "general";
+}
+
+const CATEGORY_PALETTE = [
+  "#6366f1",
+  "#10b981",
+  "#f59e0b",
+  "#ec4899",
+  "#06b6d4",
+  "#8b5cf6",
+  "#f97316",
+  "#14b8a6",
+  "#ef4444",
+  "#3b82f6",
+] as const;
+
+export function categoryAccentColor(category: string): string {
+  let hash = 0;
+  for (let i = 0; i < category.length; i += 1) {
+    hash = (hash * 31 + category.charCodeAt(i)) >>> 0;
+  }
+  return CATEGORY_PALETTE[hash % CATEGORY_PALETTE.length]!;
+}
+
+export function sortRoadmapTasks<T extends RoadmapTask>(
+  tasks: readonly T[],
+  sortKey: TaskSortKey,
+  direction: TaskSortDirection,
+  paceDeltaMap: Readonly<Record<string, number>>,
+  preferredModel: RoadmapModelKey | "auto" = "auto",
+  milestoneTitleByTaskId?: ReadonlyMap<string, string>,
+): readonly T[] {
+  const dir = direction === "asc" ? 1 : -1;
+  return tasks.toSorted((a, b) => {
+    let cmp = 0;
+    switch (sortKey) {
+      case "smart": {
+        const aDec = openDecisions(a).length > 0 ? 1 : 0;
+        const bDec = openDecisions(b).length > 0 ? 1 : 0;
+        if (aDec !== bDec) return bDec - aDec;
+        const aPref = preferredModel !== "auto" && a.model === preferredModel ? 1 : 0;
+        const bPref = preferredModel !== "auto" && b.model === preferredModel ? 1 : 0;
+        if (aPref !== bPref) return bPref - aPref;
+        const prioDiff = (b.priority ?? 0) - (a.priority ?? 0);
+        if (prioDiff !== 0) return prioDiff;
+        const paceDiff = (paceDeltaMap[b.model] ?? 0) - (paceDeltaMap[a.model] ?? 0);
+        if (Math.abs(paceDiff) >= 1) return paceDiff;
+        return (PHASE_RANK[phaseOf(a)] ?? 99) - (PHASE_RANK[phaseOf(b)] ?? 99);
+      }
+      case "priority":
+        cmp = (a.priority ?? 0) - (b.priority ?? 0);
+        break;
+      case "pace":
+        cmp = (paceDeltaMap[a.model] ?? 0) - (paceDeltaMap[b.model] ?? 0);
+        break;
+      case "quota":
+        cmp = a.estimatedQuotaPercent - b.estimatedQuotaPercent;
+        break;
+      case "model":
+        cmp = ROADMAP_MODEL_ORDER.indexOf(a.model) - ROADMAP_MODEL_ORDER.indexOf(b.model);
+        break;
+      case "category": {
+        const ca = inferTaskCategory(a, milestoneTitleByTaskId?.get(a.id));
+        const cb = inferTaskCategory(b, milestoneTitleByTaskId?.get(b.id));
+        cmp = ca.localeCompare(cb);
+        break;
+      }
+      case "effort":
+        cmp = EFFORT_RANK[a.effort] - EFFORT_RANK[b.effort];
+        break;
+      case "load":
+        cmp = LOAD_RANK[a.resourceProfile] - LOAD_RANK[b.resourceProfile];
+        break;
+      case "status":
+        cmp = (PHASE_RANK[phaseOf(a)] ?? 99) - (PHASE_RANK[phaseOf(b)] ?? 99);
+        break;
+      case "id": {
+        const prefixCmp = a.id.replace(/\d+$/, "").localeCompare(b.id.replace(/\d+$/, ""));
+        cmp = prefixCmp !== 0 ? prefixCmp : naturalTaskNumber(a.id) - naturalTaskNumber(b.id);
+        break;
+      }
+      case "title":
+        cmp = a.title.localeCompare(b.title);
+        break;
+    }
+    if (cmp !== 0) return cmp * dir;
+    return naturalTaskNumber(a.id) - naturalTaskNumber(b.id);
+  });
 }
 
 export function scheduled(t: RoadmapTask, now: number) {
@@ -626,7 +968,10 @@ export function withStartDecision(t: RoadmapTask, token: string | null, now: num
       expiresAt: new Date(now + 86400000).toISOString(),
     };
     delete copy.routeAutomatically;
-  } else delete copy.startApproval;
+  } else {
+    delete copy.startApproval;
+    delete copy.queueOrder;
+  }
   delete copy.queueReason;
   return copy;
 }
@@ -657,6 +1002,7 @@ export function withTriageDecision(
   const copy = structuredClone(t);
   delete copy.startApproval;
   delete copy.queueReason;
+  if (decision !== "approved") delete copy.queueOrder;
   const note =
     decision === "approved"
       ? "Approved for queue (awaiting send)"
@@ -672,7 +1018,18 @@ export function withTriageDecision(
 export function withTaskSettings(
   t: RoadmapTask,
   patch: Partial<
-    Pick<RoadmapTask, "model" | "verifier" | "effort" | "resourceProfile" | "prompt" | "priority">
+    Pick<
+      RoadmapTask,
+      | "model"
+      | "verifier"
+      | "effort"
+      | "resourceProfile"
+      | "prompt"
+      | "priority"
+      | "acceptance"
+      | "ownedPaths"
+      | "queueOrder"
+    >
   >,
   now: number,
   token: string,
@@ -680,10 +1037,21 @@ export function withTaskSettings(
   const next = { ...t, ...patch };
   if (!next.prompt?.trim() || next.prompt.trim() === (t.summary || t.title)) delete next.prompt;
   else next.prompt = next.prompt.trim();
+  if (patch.acceptance !== undefined) {
+    const cleaned = patch.acceptance.map((c) => c.trim()).filter(Boolean);
+    next.acceptance = cleaned.length > 0 ? cleaned : t.acceptance;
+  }
+  if (patch.ownedPaths !== undefined) {
+    const cleaned = patch.ownedPaths.map((p) => p.trim()).filter(Boolean);
+    next.ownedPaths = cleaned.length > 0 ? cleaned : t.ownedPaths;
+  }
   if (typeof next.priority === "number") {
     const clamped = Math.max(-5, Math.min(5, Math.round(next.priority)));
     if (clamped === 0) delete next.priority;
     else next.priority = clamped;
+  }
+  if (patch.queueOrder !== undefined && !Number.isFinite(patch.queueOrder)) {
+    delete next.queueOrder;
   }
   if (roadmapRoutes[next.model].instanceId === roadmapRoutes[next.verifier].instanceId) {
     next.verifier =
@@ -698,4 +1066,52 @@ export function withTaskSettings(
   if (scheduled(t, now) && t.startApproval) next.startApproval = { ...t.startApproval, token };
   else delete next.startApproval;
   return next;
+}
+
+export function reorderQueueList<T>(
+  items: readonly T[],
+  fromIndex: number,
+  toIndex: number,
+): readonly T[] {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= items.length ||
+    toIndex >= items.length
+  ) {
+    return items;
+  }
+  const next = [...items];
+  const [moved] = next.splice(fromIndex, 1);
+  if (moved === undefined) return items;
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
+export function orderQueueEntries<
+  T extends {
+    readonly task: RoadmapTask;
+    readonly targetDate?: string | undefined;
+  },
+>(
+  entries: readonly T[],
+  opts: {
+    readonly paceDeltaMap: Readonly<Record<string, number>>;
+    readonly preferredModel: RoadmapModelKey | "auto";
+    readonly now: number;
+  },
+): readonly (T & { readonly score: number })[] {
+  return entries
+    .map((entry) => ({
+      ...entry,
+      score: queueDispatchScore(entry.task, {
+        policyPriority: 1,
+        ...(entry.targetDate ? { targetDate: entry.targetDate } : {}),
+        paceDelta: opts.paceDeltaMap,
+        ...(opts.preferredModel !== "auto" ? { preferredModel: opts.preferredModel } : {}),
+        now: opts.now,
+      }),
+    }))
+    .toSorted(compareQueueItems);
 }

@@ -8,13 +8,15 @@ import {
   type ModelSelection,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { T, useGT, useMessages } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import {
   ArrowUpRightIcon,
   BotIcon,
   ClipboardCheckIcon,
+  EraserIcon,
   GitBranchPlusIcon,
   GaugeIcon,
+  MessageCircleIcon,
   PlusIcon,
   RefreshCwIcon,
   SaveIcon,
@@ -24,6 +26,11 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { newMessageId, newThreadId } from "../../lib/utils";
+import {
+  TextFieldDictationCover,
+  TextFieldSpeechControls,
+  useTextFieldSpeech,
+} from "../../speech/useTextFieldSpeech";
 import { useQuietThreadShell, useThreadShells } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
@@ -97,6 +104,7 @@ export function RoadmapPmPane({
   const [initialDraft, setInitialDraft] = useState("");
   const [batchSize, setBatchSize] = useState(20);
   const [sending, setSending] = useState(false);
+  const initialTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isPortfolio = activeProject === null;
   const scopeKey = isPortfolio
@@ -283,6 +291,33 @@ export function RoadmapPmPane({
     dispatchPendingPrompt(pendingPrompt);
   }, [pendingPrompt]);
 
+  const activeComposerDraft = useComposerDraftStore((state) =>
+    scopedRef ? (state.draftsByThreadKey[scopedThreadKey(scopedRef)]?.prompt ?? "") : "",
+  );
+  const hasDraftText = threadExists
+    ? activeComposerDraft.trim().length > 0
+    : initialDraft.trim().length > 0;
+
+  const clearDraftText = () => {
+    if (threadExists && scopedRef !== null) {
+      useComposerDraftStore.getState().setPrompt(scopedRef, "");
+      return;
+    }
+    setInitialDraft("");
+  };
+
+  const initialSpeech = useTextFieldSpeech({
+    environmentId: hostProject?.environmentId ?? EnvironmentId.make("local"),
+    projectId: hostProject?.id ?? null,
+    ownerKey: `roadmap:pm-init:${scopeKey}`,
+    label: isPortfolio ? gt`Portfolio PM` : gt`${{ project: activeProject.title }} PM`,
+    text: initialDraft,
+    textareaRef: initialTextareaRef,
+    onTextChange: setInitialDraft,
+    disabled: sending || hostProject === null || threadExists,
+  });
+
+  // Never auto-send: every quick action stages text into the composer so the user confirms first.
   const handleQuickAction = (action: PmQuickAction) => {
     const label = isPortfolio ? "each registered project" : (hostProject?.title ?? "this project");
     stagePmPrompt(quickActionInstruction(action, label, batchSize));
@@ -304,7 +339,7 @@ export function RoadmapPmPane({
   };
 
   return (
-    <aside className="flex min-h-0 w-full flex-col border-t border-border bg-card/20 lg:w-[420px] lg:shrink-0 lg:border-t-0 lg:border-l xl:w-[460px]">
+    <aside className="flex min-h-0 w-full flex-col border-t border-border bg-card/20 lg:w-[400px] lg:shrink-0 lg:border-t-0 lg:border-l xl:w-[440px]">
       {/* PM Pane Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -318,7 +353,7 @@ export function RoadmapPmPane({
               )}
             </div>
             <div className="truncate text-3xs text-muted-foreground">
-              <T>Direct ROADMAP.json sync &amp; thread launch</T>
+              <T>Drafts wait for your confirmation before sending</T>
             </div>
           </div>
         </div>
@@ -403,19 +438,19 @@ export function RoadmapPmPane({
         </div>
       </div>
 
-      <label className="flex cursor-pointer items-center gap-2 px-3 pt-2 text-xs text-muted-foreground">
-        <input
-          type="checkbox"
-          checked={showPm}
-          onChange={(event) => setShowPm(event.currentTarget.checked)}
-        />
-        <T>Show PM chats in sidebar</T>
-      </label>
-      <div className="flex flex-wrap items-center gap-2 px-3 pt-2 text-xs">
-        <label className="flex items-center gap-2">
-          <T>New tasks per project</T>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2 text-xs">
+        <label className="flex cursor-pointer items-center gap-1.5 text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={showPm}
+            onChange={(event) => setShowPm(event.currentTarget.checked)}
+          />
+          <T>Show PM in sidebar</T>
+        </label>
+        <div className="flex items-center gap-1.5">
           <select
-            className="rounded border bg-background px-1 py-1"
+            aria-label={gt`New tasks per project`}
+            className="rounded border bg-background px-1 py-0.5 text-xs"
             value={batchSize}
             onChange={(e) => setBatchSize(Number(e.currentTarget.value))}
           >
@@ -425,17 +460,30 @@ export function RoadmapPmPane({
               </option>
             ))}
           </select>
-        </label>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={sending || !hostProject}
+            onClick={() => handleQuickAction("expand")}
+          >
+            <T>
+              Grow (<Var>{batchSize}</Var>)
+            </T>
+          </Button>
+        </div>
+      </div>
+
+      {/* Quick Action Chips (Stage Only — Never Auto-Send) + Clear Draft */}
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 px-3 py-2">
         <Button
           size="xs"
-          disabled={sending || !hostProject}
-          onClick={() => handleQuickAction("expand")}
+          variant="secondary"
+          disabled={sending || hostProject === null}
+          onClick={() => handleQuickAction("discuss")}
         >
-          <T>Grow queue</T>
+          <MessageCircleIcon className="size-3" />
+          <T>Voice discuss</T>
         </Button>
-      </div>
-      {/* Quick Action Chips */}
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 px-3 py-2">
         <Button
           size="xs"
           variant="outline"
@@ -443,7 +491,7 @@ export function RoadmapPmPane({
           onClick={() => handleQuickAction("audit")}
         >
           <ClipboardCheckIcon className="size-3" />
-          <T>Audit &amp; sync</T>
+          <T>Audit</T>
         </Button>
         <Button
           size="xs"
@@ -452,7 +500,7 @@ export function RoadmapPmPane({
           onClick={() => handleQuickAction("split-goal")}
         >
           <GitBranchPlusIcon className="size-3" />
-          <T>Split goal</T>
+          <T>Split</T>
         </Button>
         <Button
           size="xs"
@@ -471,7 +519,19 @@ export function RoadmapPmPane({
             onClick={() => handleQuickAction("save-memory")}
           >
             <SaveIcon className="size-3" />
-            <T>Save memory</T>
+            <T>Memory</T>
+          </Button>
+        ) : null}
+        {hasDraftText ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={clearDraftText}
+            className="ms-auto text-muted-foreground hover:text-foreground"
+            title={gt`Clear staged text in the PM composer`}
+          >
+            <EraserIcon className="size-3" />
+            <T>Clear text</T>
           </Button>
         ) : null}
       </div>
@@ -525,35 +585,57 @@ export function RoadmapPmPane({
             }}
             className="space-y-2 rounded-xl border border-border bg-background/60 p-2.5"
           >
-            <textarea
-              rows={4}
-              value={initialDraft}
-              onChange={(event) => setInitialDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-                  event.preventDefault();
-                  const text = initialDraft.trim();
-                  if (!text || sending || hostProject === null) return;
-                  setInitialDraft("");
-                  void sendToPm(text);
-                }
-              }}
-              placeholder={gt`Pick a quick action above or type instructions for the PM Agent...`}
-              className="w-full resize-none bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
-            />
+            <TextFieldDictationCover speech={initialSpeech} inset="flush">
+              <textarea
+                ref={initialTextareaRef}
+                rows={4}
+                value={initialDraft}
+                onChange={(event) => setInitialDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                    event.preventDefault();
+                    const text = initialDraft.trim();
+                    if (!text || sending || hostProject === null) return;
+                    setInitialDraft("");
+                    void sendToPm(text);
+                  }
+                }}
+                placeholder={gt`Dictate or type instructions for the PM Agent, or click Voice discuss above...`}
+                className="w-full resize-none bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+              />
+            </TextFieldDictationCover>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-4xs text-muted-foreground">
-                <T>Ctrl+Enter to send</T>
-              </span>
-              <Button
-                type="submit"
-                size="xs"
-                variant="default"
-                disabled={sending || hostProject === null || !initialDraft.trim()}
-              >
-                <SendIcon className="size-3" />
-                <T>Start PM thread</T>
-              </Button>
+              <div className="flex items-center gap-1.5">
+                <TextFieldSpeechControls
+                  speech={initialSpeech}
+                  disabled={sending || hostProject === null}
+                />
+                <span className="text-4xs text-muted-foreground">
+                  <T>Ctrl+Enter to send</T>
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {initialDraft.trim() ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => setInitialDraft("")}
+                  >
+                    <EraserIcon className="size-3" />
+                    <T>Clear</T>
+                  </Button>
+                ) : null}
+                <Button
+                  type="submit"
+                  size="xs"
+                  variant="default"
+                  disabled={sending || hostProject === null || !initialDraft.trim()}
+                >
+                  <SendIcon className="size-3" />
+                  <T>Start PM thread</T>
+                </Button>
+              </div>
             </div>
           </form>
         </div>

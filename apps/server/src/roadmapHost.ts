@@ -22,6 +22,10 @@ export interface Config {
   capacity: [number, number, number];
   windows: { days: number[]; start: string; end: string; mode: "exclusive" | "light-only" }[];
   quota: Record<string, number>;
+  paceOnly?: boolean;
+  paceDelta?: Record<string, number>;
+  preferredModel?: string;
+  paused?: boolean;
   expiresAt: string;
   maxCpu?: number;
   maxGpu?: number;

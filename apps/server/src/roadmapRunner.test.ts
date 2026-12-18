@@ -281,4 +281,231 @@ describe("roadmap operations", () => {
     },
     90000,
   );
+
+  it("enforces pace-gated auto-queue, holds tasks with open decisions, and reconciles missing worktrees", async () => {
+    const temp = await mkdtemp(join(tmpdir(), "t3-pace-"));
+    try {
+      const root = join(temp, "repo"),
+        file = join(root, "ROADMAP.json"),
+        config = join(temp, "config.json"),
+        approvals = join(temp, "approvals.json");
+      await git(temp, "init", "-b", "main", root);
+      await git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "GL-91 already merged fix",
+      );
+      const id = ProjectId.make("test");
+      const launches: ThreadLaunchInput[] = [];
+      const blockedMerged: Job = {
+        ...job,
+        id: "GL-91",
+        status: "in-progress",
+        phase: "blocked",
+        linkedThreadId: "missing-thread",
+      };
+      const token = randomUUID();
+      const expiresAt = new Date(Date.now() + 86400000).toISOString();
+      const paceJob: Job = {
+        ...job,
+        id: "GL-92",
+        startApproval: { token, expiresAt },
+      };
+      const seedDoc = JSON.stringify({
+        version: 1,
+        milestones: [{ tasks: [blockedMerged, paceJob] }],
+      });
+      await writeFile(file, seedDoc);
+      await registerStarts(approvals, root, seedDoc, {
+        ids: ["GL-92"],
+        capacity: [10, 6, 10],
+        windows: [],
+        quota: { astra: 30, gemini: 30 },
+        paceOnly: true,
+        paceDelta: { astra: -4, gemini: 10 },
+      });
+      await writeFile(
+        config,
+        JSON.stringify({
+          ...cfg,
+          paceOnly: true,
+          paceDelta: { astra: -4, gemini: 10 },
+          projects: {
+            [root]: {
+              priority: 1,
+              mode: "manual",
+              target: "main",
+              allowedTasks: ["GL-91", "GL-92"],
+            },
+          },
+        }),
+      );
+      const runTick = async (useConfig = true) => {
+        await tick(
+          useConfig ? config : undefined,
+          [{ id, workspaceRoot: root }],
+          async () => null,
+          async (input) => {
+            launches.push(input);
+          },
+          approvals,
+          async () => host,
+        );
+        return JSON.parse(await readFile(file, "utf8")).milestones[0].tasks as Job[];
+      };
+
+      // First tick: GL-91 auto-reconciles to done from commit prefix; GL-92 held by paceOnly (-4 <= 0).
+      let tasks = await runTick(true);
+      expect(tasks[0]?.phase).toBe("done");
+      expect(tasks[0]?.note).toContain("Auto-reconciled");
+      expect(tasks[1]?.queueReason).toContain("pace delta");
+      expect(launches).toHaveLength(0);
+
+      // Adding an open decision blocks approval registration (startIssue rejects open decisions).
+      const docWithDecision = JSON.parse(await readFile(file, "utf8"));
+      docWithDecision.milestones[0].tasks[1].decisions = [
+        { id: "d1", question: "Pick camera angle", options: ["Close", "Wide"] },
+      ];
+      await writeFile(file, JSON.stringify(docWithDecision));
+      await expect(
+        registerStarts(approvals, root, JSON.stringify(docWithDecision), {
+          ids: ["GL-92"],
+          capacity: [10, 6, 10],
+          windows: [],
+          quota: { astra: 30, gemini: 30 },
+        }),
+      ).rejects.toThrow("Invalid approval");
+
+      // Answer the decision, re-register with positive paceDelta -> launches & injects Creative Direction.
+      docWithDecision.milestones[0].tasks[1].decisions[0].answer = "Close";
+      const token2 = randomUUID();
+      docWithDecision.milestones[0].tasks[1].startApproval = { token: token2, expiresAt };
+      const readyDoc = JSON.stringify(docWithDecision);
+      await writeFile(file, readyDoc);
+      await registerStarts(approvals, root, readyDoc, {
+        ids: ["GL-92"],
+        capacity: [10, 6, 10],
+        windows: [],
+        quota: { astra: 30, gemini: 30 },
+        paceOnly: true,
+        paceDelta: { astra: 12, gemini: 10 },
+      });
+      tasks = await runTick(false);
+      expect(tasks[1]?.phase).toBe("running");
+      expect(launches).toHaveLength(1);
+      expect(launches[0]?.initialMessage?.text).toContain("Creative Direction (Owner Decisions):");
+      expect(launches[0]?.initialMessage?.text).toContain("Close");
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it("pauses and resumes queue dispatch and respects manual queueOrder without breaking approvals", async () => {
+    const temp = await mkdtemp(join(tmpdir(), "t3-pause-order-"));
+    try {
+      const root = join(temp, "repo"),
+        file = join(root, "ROADMAP.json"),
+        approvals = join(temp, "approvals.json");
+      await git(temp, "init", "-b", "main", root);
+      await git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "seed",
+      );
+      const id = ProjectId.make("test");
+      const expiresAt = new Date(Date.now() + 86400000).toISOString();
+      const first: Job = {
+        ...job,
+        id: "Q-1",
+        title: "High priority second in manual order",
+        priority: 2,
+        queueOrder: 2,
+        ownedPaths: ["src/a"],
+        startApproval: { token: randomUUID(), expiresAt },
+      };
+      const second: Job = {
+        ...job,
+        id: "Q-2",
+        title: "Lower priority first in manual order",
+        priority: 0,
+        queueOrder: 1,
+        ownedPaths: ["src/b"],
+        startApproval: { token: randomUUID(), expiresAt },
+      };
+      const docJson = JSON.stringify({
+        version: 1,
+        milestones: [{ tasks: [first, second] }],
+      });
+      await writeFile(file, docJson);
+      await registerStarts(approvals, root, docJson, {
+        ids: ["Q-1", "Q-2"],
+        capacity: [10, 6, 10],
+        windows: [],
+        quota: { astra: 30, gemini: 30 },
+        paused: true,
+      });
+
+      const launches: ThreadLaunchInput[] = [];
+      const runTick = async () => {
+        await tick(
+          undefined,
+          [{ id, workspaceRoot: root }],
+          async () => null,
+          async (input) => {
+            launches.push(input);
+          },
+          approvals,
+          async () => host,
+        );
+        return JSON.parse(await readFile(file, "utf8")) as {
+          queuePaused?: boolean;
+          milestones: { tasks: Job[] }[];
+        };
+      };
+
+      // While paused, nothing launches and queuePaused + queueReason are reflected.
+      let doc = await runTick();
+      expect(doc.queuePaused).toBe(true);
+      expect(launches).toHaveLength(0);
+      expect(doc.milestones[0]?.tasks[0]?.queueReason).toBe("Queue paused");
+      expect(doc.milestones[0]?.tasks[1]?.queueReason).toBe("Queue paused");
+
+      // Reordering queueOrder alone preserves approval tickets.
+      const ledger = await readLedger(approvals);
+      expect(ticketMatches(ledger, root, { ...first, queueOrder: 1 })).toBe(true);
+      expect(ticketMatches(ledger, root, { ...second, queueOrder: 2 })).toBe(true);
+
+      // Resume via registerStarts with ids: [] keeps all existing tickets intact.
+      const currentRaw = await readFile(file, "utf8");
+      await registerStarts(approvals, root, currentRaw, {
+        ids: [],
+        capacity: [10, 6, 10],
+        windows: [],
+        quota: { astra: 30, gemini: 30 },
+        paused: false,
+      });
+      doc = await runTick();
+      expect(doc.queuePaused).toBeUndefined();
+      expect(launches).toHaveLength(1);
+      // Q-2 had queueOrder: 1 so it launches ahead of Q-1 (priority: 2, queueOrder: 2).
+      expect(launches[0]?.title).toContain("Q-2");
+      expect(doc.milestones[0]?.tasks[1]?.phase).toBe("running");
+      expect(doc.milestones[0]?.tasks[1]?.queueOrder).toBeUndefined();
+      expect(doc.milestones[0]?.tasks[0]?.queueReason).toBeUndefined();
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  }, 60000);
 });

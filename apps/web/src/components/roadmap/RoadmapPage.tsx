@@ -1,8 +1,14 @@
-import { TaskActions, selectionKey, type RunSettings } from "./TaskActions";
+import { selectionKey, type RunSettings } from "./TaskActions";
 import { RoadmapBurndown } from "./RoadmapBurndown";
-import { startScope } from "@t3tools/shared/roadmap";
+import { openDecisions, startScope } from "@t3tools/shared/roadmap";
 import { holdReason, phaseOf, type Job } from "@t3tools/shared/roadmap";
-import { WorkflowPanel, ReviewInbox } from "./WorkflowPanel";
+import { collectInboxEntries, RoadmapInboxView } from "./RoadmapInboxView";
+import { RoadmapQueueView, type QueueTaskEntry } from "./RoadmapQueueView";
+import { CompactBurndownHeader } from "./CompactBurndownHeader";
+import { CompactTaskTile } from "./CompactTaskTile";
+import { CategoryDiagramView } from "./CategoryDiagramView";
+import { PlaytestCapturePanel } from "./PlaytestCapturePanel";
+import { DesignDecisionsInbox, type PendingDecisionEntry } from "./DesignDecisionsPanel";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { executeAtomQuery, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -10,38 +16,48 @@ import { ProviderInstanceId } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
+  ArrowDownUpIcon,
   BotIcon,
-  CheckCircle2Icon,
   ChevronDownIcon,
   ChevronRightIcon,
-  CircleDotIcon,
-  CircleIcon,
   ClockIcon,
+  Columns3Icon,
+  CompassIcon,
   CpuIcon,
-  FolderIcon,
+  Gamepad2Icon,
   ChartLineIcon,
+  InboxIcon,
+  LayoutGridIcon,
+  LayersIcon,
   ListChecksIcon,
+  ListOrderedIcon,
+  MessageCircleIcon,
+  PauseIcon,
+  PlayIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
   ShieldAlertIcon,
   TargetIcon,
   Trash2Icon,
+  XIcon,
+  ZapIcon,
 } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
+import { isElectron } from "../../env";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { cn } from "../../lib/utils";
+import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useProjects, useThreadShells } from "../../state/entities";
 import { environmentPresentations } from "../../state/presentation";
 import { projectEnvironment } from "../../state/projects";
-import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
-import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { SidebarInset } from "../ui/sidebar";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { toastManager } from "../ui/toast";
 import {
@@ -49,16 +65,25 @@ import {
   rankSeriesForNextTask,
   readBurndownProfilesState,
 } from "../usage/usageBurndown.logic";
-import {
-  WorkspaceBreadcrumb,
-  WorkspaceBreadcrumbItem,
-  WorkspaceBreadcrumbSeparator,
-} from "../WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
+import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import {
   autoStartIssue,
+  buildModelPaceDeltaMap,
+  buildPlaytestIngestPrompt,
+  categoryAccentColor,
+  findPaceSeriesForModel,
   formatPriority,
+  inferTaskCategory,
+  isModelAbovePaceTarget,
+  orderQueueEntries,
+  quickActionInstruction,
+  readQueuePreferences,
+  saveQueuePreferences,
   scheduled,
+  sortRoadmapTasks,
+  TASK_SORT_OPTIONS,
+  withDecisionAnswer,
   withStartDecision,
   withTaskSettings,
   withTriageDecision,
@@ -80,8 +105,11 @@ import {
   type RoadmapEffortLevel,
   type RoadmapMilestone,
   type RoadmapModelKey,
+  type RoadmapQueuePreferences,
   type RoadmapTask,
   type RoadmapTaskStatus,
+  type TaskSortDirection,
+  type TaskSortKey,
   type TriageDecision,
 } from "./roadmapDashboard.logic";
 import {
@@ -109,6 +137,7 @@ import { RoadmapPmPane } from "./RoadmapPmPane";
 
 type StatusFilter =
   | "active"
+  | "decisions"
   | "approved"
   | "todo"
   | "in-progress"
@@ -117,14 +146,11 @@ type StatusFilter =
   | "done"
   | "all";
 
+type TaskLayoutMode = "board" | "grid" | "diagram";
+type TaskGroupBy = "category" | "status" | "milestone" | "model" | "flat";
+
 function projectKeyOf(project: EnvironmentProject): string {
   return `${project.environmentId}:${project.id}`;
-}
-
-function StatusGlyph({ status }: { readonly status: RoadmapTaskStatus }) {
-  if (status === "done") return <CheckCircle2Icon className="size-3.5 text-foreground" />;
-  if (status === "in-progress") return <CircleDotIcon className="size-3.5 text-foreground" />;
-  return <CircleIcon className="size-3.5 text-muted-foreground" />;
 }
 
 export function RoadmapPage() {
@@ -137,7 +163,7 @@ export function RoadmapPage() {
   const generation = useRef(0);
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
 
-  const [view, setView] = useState<"tasks" | "burndown">("tasks");
+  const [view, setView] = useState<"tasks" | "queue" | "inbox" | "burndown">("tasks");
   const [selectedTasks, setSelectedTasks] = useState<ReadonlySet<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -182,14 +208,24 @@ export function RoadmapPage() {
 
   const [selectedProjectKey, setSelectedProjectKey] = useState<string>("all");
   const [modelFilter, setModelFilter] = useState<RoadmapModelKey | "all">("all");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("active");
   const [fitsBudgetOnly, setFitsBudgetOnly] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [taskLayout, setTaskLayout] = useState<TaskLayoutMode>("board");
+  const [groupBy, setGroupBy] = useState<TaskGroupBy>("category");
+  const [sortKey, setSortKey] = useState<TaskSortKey>("smart");
+  const [sortDir, setSortDir] = useState<TaskSortDirection>("desc");
+  const [expandedTaskIds, setExpandedTaskIds] = useState<ReadonlySet<string>>(() => new Set());
   const [collapsedMilestones, setCollapsedMilestones] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const [showPmPane, setShowPmPane] = useState(true);
+  const [showPcBar, setShowPcBar] = useState(false);
+  const [showPlaytestPanel, setShowPlaytestPanel] = useState(false);
+  const [playtestProjectKey, setPlaytestProjectKey] = useState<string>("");
   const [pendingPmPrompt, setPendingPmPrompt] = useState<string | null>(null);
+  const [queuePrefs, setQueuePrefs] = useState<RoadmapQueuePreferences>(readQueuePreferences);
   const [launchingId, setLaunchingId] = useState<string | null>(null);
 
   // Add-task form state
@@ -251,12 +287,19 @@ export function RoadmapPage() {
       | ProjectRoadmapDocument
       | ((latestDoc: ProjectRoadmapDocument) => ProjectRoadmapDocument | null),
     startIdsInput: string[] = [],
+    options?: {
+      readonly syncQueueConfig?: boolean;
+      readonly queuePrefsOverride?: RoadmapQueuePreferences;
+      readonly pcSettingsOverride?: PcResourceSettings;
+    },
   ) => {
     const key = projectKeyOf(project);
     if (savingRef.current) return false;
     savingRef.current = true;
     setSaving(true);
     try {
+      const effectiveQueuePrefs = options?.queuePrefsOverride ?? queuePrefs;
+      const effectivePcSettings = options?.pcSettingsOverride ?? pcSettings;
       const attemptWrite = async (
         baseDoc: ProjectRoadmapDocument | undefined,
         expectedRoadmap: string | null | undefined,
@@ -285,6 +328,8 @@ export function RoadmapPage() {
             }
           }
         const contents = serializeRoadmapDocument(nextDoc);
+        const includeStarts =
+          startIds.length > 0 || (options?.syncQueueConfig === true && expectedRoadmap !== null);
         const result = await runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
           environmentId: project.environmentId,
           input: {
@@ -292,18 +337,18 @@ export function RoadmapPage() {
             relativePath: ROADMAP_FILE_PATH,
             contents,
             expectedRoadmap,
-            ...(startIds.length
+            ...(includeStarts
               ? {
                   roadmapStarts: {
                     ids: startIds,
                     capacity: [
-                      pcSettings.capacity.cpu,
-                      pcSettings.capacity.gpu,
-                      pcSettings.capacity.ram,
+                      effectivePcSettings.capacity.cpu,
+                      effectivePcSettings.capacity.gpu,
+                      effectivePcSettings.capacity.ram,
                     ] as const,
                     windows:
-                      pcSettings.override === "auto"
-                        ? pcSettings.blocks
+                      effectivePcSettings.override === "auto"
+                        ? effectivePcSettings.blocks
                             .filter((b) => b.enabled)
                             .map((b) => ({
                               days: b.days,
@@ -311,25 +356,31 @@ export function RoadmapPage() {
                               end: formatMinutesAsTime(b.endMinute),
                               mode: b.mode,
                             }))
-                        : pcSettings.override === "full"
+                        : effectivePcSettings.override === "full"
                           ? []
                           : [
                               {
                                 days: [0, 1, 2, 3, 4, 5, 6],
                                 start: "00:00",
                                 end: "00:00",
-                                mode: pcSettings.override,
+                                mode: effectivePcSettings.override,
                               },
                             ],
                     quota: Object.fromEntries(
-                      Object.entries(ROADMAP_MODELS).map(([modelKey, spec]) => {
-                        const series = rankedPace.find((r) => r.driver === spec.driverKind);
+                      ROADMAP_MODEL_ORDER.map((modelKey) => {
+                        const series = findPaceSeriesForModel(modelKey, timeline.allSeries);
                         return [
                           modelKey,
                           series ? Math.max(series.safeTodayPercent, series.remainingPercent) : 100,
                         ];
                       }),
                     ),
+                    paceOnly: effectiveQueuePrefs.paceOnly,
+                    paceDelta: paceDeltaMap,
+                    ...(effectiveQueuePrefs.preferredModel !== "auto"
+                      ? { preferredModel: effectiveQueuePrefs.preferredModel }
+                      : {}),
+                    paused: effectiveQueuePrefs.paused,
                   },
                 }
               : {}),
@@ -409,6 +460,8 @@ export function RoadmapPage() {
     burndownState.profiles[0]!;
   const timeline = buildBurndownTimeline(presentations, now, [], activeProfile);
   const rankedPace = rankSeriesForNextTask(timeline.visibleSeries);
+  const hasLivePace = timeline.allSeries.length > 0;
+  const paceDeltaMap = buildModelPaceDeltaMap(timeline.allSeries);
 
   const activeProject =
     selectedProjectKey === "all"
@@ -416,6 +469,11 @@ export function RoadmapPage() {
       : (liveProjects.find((p) => projectKeyOf(p) === selectedProjectKey) ?? null);
 
   const visibleProjects = activeProject ? [activeProject] : liveProjects;
+  const playtestProject =
+    liveProjects.find((p) => projectKeyOf(p) === playtestProjectKey) ??
+    activeProject ??
+    liveProjects[0] ??
+    null;
 
   const effectiveDraftProject =
     liveProjects.find((p) => projectKeyOf(p) === draftProjectKey) ??
@@ -816,6 +874,126 @@ export function RoadmapPage() {
     );
   };
 
+  const answerTaskDecision = async (
+    project: EnvironmentProject,
+    task: RoadmapTask,
+    decisionId: string,
+    answer: string,
+  ) => {
+    const ok = await writeProjectDocument(project, (latestDoc) => ({
+      ...latestDoc,
+      milestones: latestDoc.milestones.map((ms) => ({
+        ...ms,
+        tasks: ms.tasks.map((t) =>
+          t.id === task.id ? withDecisionAnswer(t, decisionId, answer, Date.now()) : t,
+        ),
+      })),
+    }));
+    if (ok) {
+      toastManager.add({
+        type: "success",
+        title: gt`Creative decision saved for ${task.id}`,
+      });
+    }
+    return ok;
+  };
+
+  const handlePlaytestCreateTasks = ({
+    project,
+    notes,
+    autoApproveUnambiguous,
+  }: {
+    readonly project: EnvironmentProject;
+    readonly notes: string;
+    readonly autoApproveUnambiguous: boolean;
+  }) => {
+    setSelectedProjectKey(projectKeyOf(project));
+    setShowPmPane(true);
+    setPendingPmPrompt(
+      buildPlaytestIngestPrompt({
+        projectName: project.title,
+        notes,
+        autoApproveUnambiguous,
+      }),
+    );
+    toastManager.add({
+      type: "info",
+      title: gt`Staged in ${{ project: project.title }} PM composer — review and press Send`,
+    });
+  };
+
+  const handleStartVoiceDiscussion = (project: EnvironmentProject | null, seedNotes = "") => {
+    if (project) setSelectedProjectKey(projectKeyOf(project));
+    setShowPmPane(true);
+    const label = project ? project.title : "all projects";
+    const base = quickActionInstruction("discuss", label);
+    const text = seedNotes ? `${base}\n\nPlaytest notes to discuss first:\n${seedNotes}` : base;
+    setPendingPmPrompt(text);
+    toastManager.add({
+      type: "info",
+      title: gt`Discussion prompt staged in PM composer — press Send when ready`,
+    });
+  };
+
+  const handleSmartAutoQueue = async (project: EnvironmentProject) => {
+    const allTasks = jobs(project);
+    const eligible = allTasks.filter((t) => {
+      if (t.status !== "todo" || busy.includes(t) || scheduled(t, now) || autoStartIssue(t))
+        return false;
+      const p = phaseOf(t);
+      if (p === "deferred" || p === "rejected") return false;
+      if (queuePrefs.paceOnly && !isModelAbovePaceTarget(t.model, paceDeltaMap, hasLivePace)) {
+        return false;
+      }
+      if (queuePrefs.preferredModel !== "auto" && t.model !== queuePrefs.preferredModel) {
+        return false;
+      }
+      return true;
+    });
+    if (eligible.length === 0) {
+      toastManager.add({
+        type: "info",
+        title: queuePrefs.paceOnly
+          ? gt`No ready tasks match models currently above burndown pace target`
+          : gt`No eligible tasks ready to auto-queue`,
+      });
+      return;
+    }
+    const sorted = sortRoadmapTasks(
+      eligible,
+      "smart",
+      "desc",
+      paceDeltaMap,
+      queuePrefs.preferredModel,
+    );
+    await decideStarts(project, [...sorted], true);
+  };
+
+  const toggleTaskExpand = (taskKey: string) => {
+    setExpandedTaskIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskKey)) next.delete(taskKey);
+      else next.add(taskKey);
+      return next;
+    });
+  };
+
+  const jumpToTask = (project: EnvironmentProject, task: RoadmapTask) => {
+    const pKey = projectKeyOf(project);
+    setTaskLayout("board");
+    setSearchQuery(task.id);
+    setStatusFilter("all");
+    setModelFilter("all");
+    setCategoryFilter("all");
+    setFitsBudgetOnly(false);
+    setCollapsedMilestones(new Set());
+    setExpandedTaskIds((prev) => {
+      const next = new Set(prev);
+      next.add(`${pKey}:${task.id}`);
+      return next;
+    });
+  };
+
   const toggleMilestoneCollapse = (key: string) => {
     setCollapsedMilestones((prev) => {
       const next = new Set(prev);
@@ -827,8 +1005,12 @@ export function RoadmapPage() {
 
   const matchesTaskFilter = (task: RoadmapTask, projectName: string, milestoneTitle: string) => {
     const phase = phaseOf(task);
+    const category = inferTaskCategory(task, milestoneTitle);
     if (modelFilter !== "all" && task.model !== modelFilter) return false;
-    if (statusFilter === "active") {
+    if (categoryFilter !== "all" && category !== categoryFilter) return false;
+    if (statusFilter === "decisions") {
+      if (openDecisions(task).length === 0 || task.status === "done") return false;
+    } else if (statusFilter === "active") {
       if (
         (task.status === "done" && !busy.includes(task)) ||
         phase === "deferred" ||
@@ -858,11 +1040,48 @@ export function RoadmapPage() {
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       const hay =
-        `${task.id} ${task.title} ${task.summary} ${task.prompt ?? ""} ${task.acceptance.join(" ")} ${projectName} ${milestoneTitle}`.toLowerCase();
+        `${task.id} ${task.title} ${task.summary} ${task.prompt ?? ""} ${category} ${task.acceptance.join(" ")} ${projectName} ${milestoneTitle}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   };
+
+  const pendingDecisionEntries: PendingDecisionEntry[] = visibleProjects.flatMap((project) => {
+    const doc = docsByProject[projectKeyOf(project)];
+    if (!doc) return [];
+    return doc.milestones.flatMap((ms) =>
+      ms.tasks.flatMap((task) => {
+        if (task.status === "done") return [];
+        return openDecisions(task).map((decision) => ({
+          project,
+          milestoneTitle: ms.title,
+          task,
+          decision,
+        }));
+      }),
+    );
+  });
+
+  const categoryCounts = new Map<string, number>();
+  for (const project of visibleProjects) {
+    const doc = docsByProject[projectKeyOf(project)];
+    if (!doc) continue;
+    for (const ms of doc.milestones) {
+      for (const task of ms.tasks) {
+        if (task.status === "done" && statusFilter === "active") continue;
+        const cat = inferTaskCategory(task, ms.title);
+        categoryCounts.set(cat, (categoryCounts.get(cat) ?? 0) + 1);
+      }
+    }
+  }
+  const sortedCategories = [...categoryCounts.entries()].toSorted((a, b) => b[1] - a[1]);
+
+  const quotaMap = Object.fromEntries(
+    ROADMAP_MODEL_ORDER.map((key) => [
+      key,
+      findPaceSeriesForModel(key, timeline.allSeries)?.safeTodayPercent ?? 0,
+    ]),
+  );
 
   const allTotals = liveProjects.reduce(
     (acc, project) => {
@@ -880,41 +1099,373 @@ export function RoadmapPage() {
     { total: 0, todo: 0, inProgress: 0, done: 0 },
   );
 
+  const inboxEntries = collectInboxEntries(visibleProjects, docsByProject, activity);
+  const visibleDocs = visibleProjects
+    .map((p) => docsByProject[projectKeyOf(p)])
+    .filter((d): d is ProjectRoadmapDocument => Boolean(d));
+
+  const contentArea = workspaceAreaProps("home", 1, gt`Home`);
+  const smartQueueProjects = activeProject ? [activeProject] : liveProjects;
+  const smartQueueReadyCount = smartQueueProjects.reduce(
+    (sum, project) =>
+      sum +
+      jobs(project).filter((t) => {
+        if (t.status !== "todo" || busy.includes(t) || scheduled(t, now) || autoStartIssue(t))
+          return false;
+        const p = phaseOf(t);
+        if (p === "deferred" || p === "rejected") return false;
+        if (queuePrefs.paceOnly && !isModelAbovePaceTarget(t.model, paceDeltaMap, hasLivePace))
+          return false;
+        if (queuePrefs.preferredModel !== "auto" && t.model !== queuePrefs.preferredModel)
+          return false;
+        return true;
+      }).length,
+    0,
+  );
+
+  const handleSmartAutoQueueAll = async () => {
+    for (const project of smartQueueProjects) {
+      await handleSmartAutoQueue(project);
+    }
+  };
+
+  const syncQueuePolicyToServer = async (
+    nextQueuePrefs: RoadmapQueuePreferences,
+    nextPcSettings: PcResourceSettings,
+  ) => {
+    const existingProjects = liveProjects.filter((p) => {
+      const doc = docsByProject[projectKeyOf(p)];
+      return Boolean(doc && snapshots.current.get(doc));
+    });
+    if (existingProjects.length === 0) return false;
+    const targets = existingProjects.filter((p) => {
+      const doc = docsByProject[projectKeyOf(p)];
+      return (
+        Boolean(doc?.queuePaused) !== nextQueuePrefs.paused ||
+        jobs(p).some((t) => scheduled(t, now) || t.queueReason === "Queue paused")
+      );
+    });
+    const toWrite = targets.length > 0 ? targets : [existingProjects[0]!];
+    let synced = false;
+    for (let i = 0; i < toWrite.length; i += 1) {
+      const project = toWrite[i]!;
+      const ok = await writeProjectDocument(
+        project,
+        (latestDoc) => {
+          const { queuePaused: _prevPaused, ...rest } = latestDoc;
+          return {
+            ...rest,
+            ...(nextQueuePrefs.paused ? { queuePaused: true } : {}),
+            milestones: latestDoc.milestones.map((ms) => ({
+              ...ms,
+              tasks: ms.tasks.map((t) => {
+                if (!nextQueuePrefs.paused && t.queueReason === "Queue paused") {
+                  const copy = structuredClone(t);
+                  delete copy.queueReason;
+                  return copy;
+                }
+                return t;
+              }),
+            })),
+          };
+        },
+        [],
+        {
+          syncQueueConfig: i === 0,
+          queuePrefsOverride: nextQueuePrefs,
+          pcSettingsOverride: nextPcSettings,
+        },
+      );
+      if (ok && i === 0) synced = true;
+    }
+    return synced;
+  };
+
+  const handleToggleQueuePaused = async (nextPaused: boolean) => {
+    const nextPrefs: RoadmapQueuePreferences = { ...queuePrefs, paused: nextPaused };
+    saveQueuePreferences(nextPrefs);
+    setQueuePrefs(nextPrefs);
+    await syncQueuePolicyToServer(nextPrefs, pcSettings);
+    toastManager.add({
+      type: nextPaused ? "warning" : "success",
+      title: nextPaused ? gt`Auto-queue paused` : gt`Auto-queue resumed`,
+      description: nextPaused
+        ? gt`Active workers finish safely; no new queued tasks will launch.`
+        : gt`Scheduler will dispatch queued tasks in order.`,
+    });
+  };
+
+  const handleUpdateQueuePrefsSynced = (
+    updater: (prev: RoadmapQueuePreferences) => RoadmapQueuePreferences,
+  ) => {
+    const next = updater(queuePrefs);
+    saveQueuePreferences(next);
+    setQueuePrefs(next);
+    void syncQueuePolicyToServer(next, pcSettings);
+  };
+
+  const handleUpdatePcOverrideSynced = (override: PcModeOverride) => {
+    const next: PcResourceSettings = { ...pcSettings, override };
+    savePcResourceSettings(next);
+    setPcSettings(next);
+    void syncQueuePolicyToServer(queuePrefs, next);
+  };
+
+  const handleReorderQueueEntries = async (ordered: readonly QueueTaskEntry[]) => {
+    const orderByProject = new Map<
+      string,
+      { project: EnvironmentProject; orders: Map<string, number> }
+    >();
+    ordered.forEach((entry, idx) => {
+      const pKey = projectKeyOf(entry.project);
+      let bucket = orderByProject.get(pKey);
+      if (!bucket) {
+        bucket = { project: entry.project, orders: new Map() };
+        orderByProject.set(pKey, bucket);
+      }
+      bucket.orders.set(entry.task.id, idx + 1);
+    });
+
+    for (const { project, orders } of orderByProject.values()) {
+      const doc = docsByProject[projectKeyOf(project)];
+      if (!doc) continue;
+      const changed = doc.milestones.some((ms) =>
+        ms.tasks.some((t) => {
+          const desired = orders.get(t.id);
+          return desired !== undefined && t.queueOrder !== desired;
+        }),
+      );
+      if (!changed) continue;
+      await writeProjectDocument(project, (latestDoc) => ({
+        ...latestDoc,
+        milestones: latestDoc.milestones.map((ms) => ({
+          ...ms,
+          tasks: ms.tasks.map((t) => {
+            const desired = orders.get(t.id);
+            if (desired === undefined) return t;
+            return { ...t, queueOrder: desired };
+          }),
+        })),
+      }));
+    }
+  };
+
+  const handleResetManualQueueOrder = async (entries: readonly QueueTaskEntry[]) => {
+    const idsByProject = new Map<string, { project: EnvironmentProject; ids: Set<string> }>();
+    for (const entry of entries) {
+      if (entry.task.queueOrder === undefined) continue;
+      const pKey = projectKeyOf(entry.project);
+      let bucket = idsByProject.get(pKey);
+      if (!bucket) {
+        bucket = { project: entry.project, ids: new Set() };
+        idsByProject.set(pKey, bucket);
+      }
+      bucket.ids.add(entry.task.id);
+    }
+    for (const { project, ids } of idsByProject.values()) {
+      await writeProjectDocument(project, (latestDoc) => ({
+        ...latestDoc,
+        milestones: latestDoc.milestones.map((ms) => ({
+          ...ms,
+          tasks: ms.tasks.map((t) => {
+            if (!ids.has(t.id)) return t;
+            const copy = structuredClone(t);
+            delete copy.queueOrder;
+            return copy;
+          }),
+        })),
+      }));
+    }
+    toastManager.add({
+      type: "success",
+      title: gt`Queue reset to automatic priority order`,
+    });
+  };
+
+  const handleHoldQueuedTask = async (project: EnvironmentProject, task: RoadmapTask) => {
+    await triageTask(project, task, "approved");
+  };
+
+  const handleHoldAllQueuedTasks = async (entries: readonly QueueTaskEntry[]) => {
+    const byProject = new Map<string, { project: EnvironmentProject; ids: Set<string> }>();
+    for (const entry of entries) {
+      const pKey = projectKeyOf(entry.project);
+      let bucket = byProject.get(pKey);
+      if (!bucket) {
+        bucket = { project: entry.project, ids: new Set() };
+        byProject.set(pKey, bucket);
+      }
+      bucket.ids.add(entry.task.id);
+    }
+    const at = Date.now();
+    for (const { project, ids } of byProject.values()) {
+      await writeProjectDocument(
+        project,
+        (latestDoc) => ({
+          ...latestDoc,
+          milestones: latestDoc.milestones.map((ms) => ({
+            ...ms,
+            tasks: ms.tasks.map((t) => (ids.has(t.id) ? withTriageDecision(t, "approved", at) : t)),
+          })),
+        }),
+        [...ids],
+      );
+    }
+    toastManager.add({
+      type: "success",
+      title: gt`Moved queued tasks to Staged Approved`,
+    });
+  };
+
+  const handleSendStagedEntries = async (entries: readonly QueueTaskEntry[]) => {
+    const byProject = new Map<string, { project: EnvironmentProject; tasks: RoadmapTask[] }>();
+    for (const entry of entries) {
+      const pKey = projectKeyOf(entry.project);
+      let bucket = byProject.get(pKey);
+      if (!bucket) {
+        bucket = { project: entry.project, tasks: [] };
+        byProject.set(pKey, bucket);
+      }
+      bucket.tasks.push(entry.task);
+    }
+    for (const { project, tasks } of byProject.values()) {
+      await decideStarts(project, tasks, true);
+    }
+  };
+
+  const allTasksByProject = new Map<string, readonly RoadmapTask[]>(
+    liveProjects.map((project) => [projectKeyOf(project), jobs(project)]),
+  );
+  const runningQueueEntries: QueueTaskEntry[] = [];
+  const activeQueueEntries: QueueTaskEntry[] = [];
+  const stagedQueueEntries: QueueTaskEntry[] = [];
+  const readyBacklogEntries: QueueTaskEntry[] = [];
+  for (const project of visibleProjects) {
+    const doc = docsByProject[projectKeyOf(project)];
+    if (!doc) continue;
+    for (const milestone of doc.milestones) {
+      for (const task of milestone.tasks) {
+        const phase = phaseOf(task);
+        const live = busy.includes(task);
+        const entry: QueueTaskEntry = {
+          project,
+          milestone,
+          task,
+          targetDate: milestone.targetDate,
+        };
+        if (live || phase === "running" || phase === "verifying") {
+          runningQueueEntries.push(entry);
+        } else if (scheduled(task, now)) {
+          activeQueueEntries.push(entry);
+        } else if (task.status === "todo" && phase === "approved") {
+          stagedQueueEntries.push(entry);
+        } else if (
+          task.status === "todo" &&
+          phase !== "deferred" &&
+          phase !== "rejected" &&
+          !autoStartIssue(task)
+        ) {
+          readyBacklogEntries.push(entry);
+        }
+      }
+    }
+  }
+  const orderedActiveQueue = orderQueueEntries(activeQueueEntries, {
+    paceDeltaMap,
+    preferredModel: queuePrefs.preferredModel,
+    now,
+  });
+  const orderedReadyBacklog = orderQueueEntries(readyBacklogEntries, {
+    paceDeltaMap,
+    preferredModel: queuePrefs.preferredModel,
+    now,
+  });
+  const queueBadgeCount = activeQueueEntries.length + runningQueueEntries.length;
+
   return (
-    <AppRouteModal label={gt`Roadmap`}>
+    <SidebarInset
+      {...contentArea}
+      role="main"
+      className="flex h-dvh min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
+    >
+      {isElectron ? <WorkspacePageHeader electron /> : null}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="flex min-h-12 flex-wrap shrink-0 items-center gap-2 border-b ps-4 pe-2 py-2">
-          <WorkspaceBreadcrumb
-            ariaLabel={gt`Roadmap breadcrumb`}
-            className="hidden min-w-0 xl:flex"
-          >
-            <WorkspaceBreadcrumbItem>
-              <h1>
-                <T>Roadmap</T>
-              </h1>
-            </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator />
-            <WorkspaceBreadcrumbItem current>
-              <span className="text-xs text-muted-foreground tabular-nums">
-                <T>
-                  <Var>{allTotals.inProgress}</Var> active · <Var>{allTotals.todo}</Var> to do ·{" "}
-                  <Var>{allTotals.done}</Var> done
-                </T>
+        {/* Compact Main Header: Project Switcher + Primary Creative Actions */}
+        <header className="flex min-h-11 shrink-0 flex-wrap items-center gap-1.5 border-b border-border px-3 py-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            {liveProjects.map((project) => {
+              const key = projectKeyOf(project);
+              const doc = docsByProject[key];
+              const counts = doc
+                ? countDocumentTasks(doc)
+                : { total: 0, todo: 0, inProgress: 0, done: 0 };
+              return (
+                <Button
+                  key={key}
+                  size="xs"
+                  variant={selectedProjectKey === key ? "secondary" : "ghost"}
+                  onClick={() => {
+                    setSelectedProjectKey(key);
+                    setPlaytestProjectKey(key);
+                    setCategoryFilter("all");
+                  }}
+                >
+                  {project.title}
+                  <span className="ms-1 text-3xs text-muted-foreground tabular-nums">
+                    {counts.done}/{counts.total}
+                  </span>
+                </Button>
+              );
+            })}
+            <Button
+              size="xs"
+              variant={selectedProjectKey === "all" ? "secondary" : "ghost"}
+              onClick={() => {
+                setSelectedProjectKey("all");
+                setCategoryFilter("all");
+              }}
+            >
+              <T>All</T>
+              <span className="ms-1 text-3xs text-muted-foreground tabular-nums">
+                {allTotals.done}/{allTotals.total}
               </span>
-            </WorkspaceBreadcrumbItem>
-          </WorkspaceBreadcrumb>
+            </Button>
+          </div>
+
           <ToggleGroup
             aria-label={gt`Roadmap view`}
             variant="segmented"
             value={[view]}
             onValueChange={(vals) => {
               const v = vals[0];
-              if (v === "tasks" || v === "burndown") setView(v);
+              if (v === "tasks" || v === "queue" || v === "inbox" || v === "burndown") setView(v);
             }}
           >
             <Toggle value="tasks">
               <ListChecksIcon className="size-3.5" />
-              <T>Tasks</T>
+              <T>Home</T>
+            </Toggle>
+            <Toggle value="queue">
+              <ListOrderedIcon className="size-3.5" />
+              <T>Queue</T>
+              {queuePrefs.paused ? (
+                <span className="ms-1 rounded-full bg-warning-surface px-1.5 text-4xs font-semibold text-warning tabular-nums">
+                  {queueBadgeCount > 0 ? `${queueBadgeCount}` : "II"}
+                </span>
+              ) : queueBadgeCount > 0 ? (
+                <span className="ms-1 rounded-full bg-primary/15 px-1.5 text-4xs font-semibold text-primary tabular-nums">
+                  {queueBadgeCount}
+                </span>
+              ) : null}
+            </Toggle>
+            <Toggle value="inbox">
+              <InboxIcon className="size-3.5" />
+              <T>Inbox</T>
+              {inboxEntries.length > 0 ? (
+                <span className="ms-1 rounded-full bg-amber-500/20 px-1.5 text-4xs font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
+                  {inboxEntries.length}
+                </span>
+              ) : null}
             </Toggle>
             <Toggle value="burndown">
               <ChartLineIcon className="size-3.5" />
@@ -924,17 +1475,58 @@ export function RoadmapPage() {
 
           <div
             className={cn(
-              "ms-auto flex shrink-0 items-center gap-1.5",
-              view === "burndown" && "hidden",
+              "ms-auto flex shrink-0 flex-wrap items-center gap-1.5",
+              view !== "tasks" && "hidden",
             )}
           >
             <Button
               size="xs"
-              variant={addingTask ? "secondary" : "default"}
+              variant={showPlaytestPanel ? "default" : "outline"}
+              disabled={!playtestProject}
+              onClick={() => setShowPlaytestPanel((prev) => !prev)}
+            >
+              <Gamepad2Icon className="size-3.5" />
+              <T>Playtest</T>
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={!liveProjects.length}
+              onClick={() => handleStartVoiceDiscussion(activeProject)}
+            >
+              <MessageCircleIcon className="size-3.5" />
+              <T>Discuss</T>
+            </Button>
+            <Button
+              size="xs"
+              variant={addingTask ? "secondary" : "ghost"}
               onClick={() => setAddingTask((prev) => !prev)}
             >
               <PlusIcon className="size-3.5" />
-              <T>Add task</T>
+              <T>New task</T>
+            </Button>
+            <Button
+              size="xs"
+              variant={showPcBar || showScheduleDrawer ? "secondary" : "ghost"}
+              onClick={() => setShowPcBar((prev) => !prev)}
+              title={gt`PC resource load & availability schedule`}
+            >
+              <span
+                aria-hidden
+                className="size-2 rounded-full"
+                style={{
+                  backgroundColor:
+                    activePcMode.mode === "full"
+                      ? "#22c55e"
+                      : activePcMode.mode === "light-only"
+                        ? "#f59e0b"
+                        : "#f43f5e",
+                }}
+              />
+              <CpuIcon className="size-3" />
+              <span className="tabular-nums">
+                {runningUsage.cpu}/{activePcMode.effectiveCapacity.cpu}
+              </span>
             </Button>
             <Button
               size="xs"
@@ -954,456 +1546,252 @@ export function RoadmapPage() {
               <RefreshCwIcon className={cn("size-3.5", syncing && "animate-spin")} />
             </Button>
           </div>
-          <AppRouteModalClose />
         </header>
 
-        {/* Split-Pane Body: Left Roadmap View + Right Embedded PM & Audit Agent */}
+        {/* Main Body: Dedicated Burndown / Dedicated Queue / Dedicated Inbox / Split-Pane Home + Right PM Agent */}
         {view === "burndown" && <RoadmapBurndown now={now} back={() => setView("tasks")} />}
+        {view === "queue" && (
+          <RoadmapQueueView
+            runningEntries={runningQueueEntries}
+            activeQueueEntries={activeQueueEntries}
+            stagedEntries={stagedQueueEntries}
+            readyBacklogEntries={orderedReadyBacklog}
+            docs={visibleDocs}
+            allTasksByProject={allTasksByProject}
+            busyTasks={busy}
+            now={now}
+            saving={saving}
+            launching={launchingId !== null}
+            queuePrefs={queuePrefs}
+            pcSettings={pcSettings}
+            activePcMode={activePcMode}
+            runningUsage={runningUsage}
+            paceDeltaMap={paceDeltaMap}
+            hasLivePace={hasLivePace}
+            onBack={() => setView("tasks")}
+            onTogglePaused={handleToggleQueuePaused}
+            onUpdateQueuePrefs={handleUpdateQueuePrefsSynced}
+            onUpdatePcOverride={handleUpdatePcOverrideSynced}
+            onReorderActiveQueue={handleReorderQueueEntries}
+            onReorderStagedQueue={handleReorderQueueEntries}
+            onResetManualOrder={handleResetManualQueueOrder}
+            onUpdateSettings={changeSettings}
+            onHoldQueuedTask={handleHoldQueuedTask}
+            onHoldAllQueuedTasks={handleHoldAllQueuedTasks}
+            onRemoveQueuedTask={async (project, task) => {
+              await decideStarts(project, [task], false);
+            }}
+            onSendStagedTasks={handleSendStagedEntries}
+            onTriageTask={triageTask}
+            onKickOffTask={handleKickOff}
+            onAskPm={(project, task) => {
+              setView("tasks");
+              handleAskPmAboutTask(project, task);
+            }}
+            onSelectTask={(project, task) => {
+              setView("tasks");
+              jumpToTask(project, task);
+            }}
+          />
+        )}
+        {view === "inbox" && (
+          <RoadmapInboxView
+            entries={inboxEntries}
+            docs={visibleDocs}
+            saving={saving}
+            onBack={() => setView("tasks")}
+            onChangeTask={changeTask}
+            onSelectTask={(project, task) => {
+              setView("tasks");
+              jumpToTask(project, task);
+            }}
+          />
+        )}
         <div
-          className={cn(
-            "flex min-h-0 flex-1 flex-col lg:flex-row",
-            view === "burndown" && "hidden",
-          )}
+          className={cn("flex min-h-0 flex-1 flex-col lg:flex-row", view !== "tasks" && "hidden")}
         >
           <ScrollArea className="min-h-0 min-w-0 flex-1" observeContent>
-            <WorkspacePageContainer width="wide">
-              <div className="space-y-5">
-                {/* Project Switcher Tabs */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant={selectedProjectKey === "all" ? "secondary" : "ghost"}
-                    onClick={() => setSelectedProjectKey("all")}
-                  >
-                    <T>All Projects</T>
-                    <span className="ms-1 text-3xs text-muted-foreground tabular-nums">
-                      {allTotals.done}/{allTotals.total}
-                    </span>
-                  </Button>
-                  {liveProjects.map((project) => {
-                    const key = projectKeyOf(project);
-                    const doc = docsByProject[key];
-                    const counts = doc
-                      ? countDocumentTasks(doc)
-                      : { total: 0, todo: 0, inProgress: 0, done: 0 };
-                    return (
-                      <Button
-                        key={key}
-                        size="xs"
-                        variant={selectedProjectKey === key ? "secondary" : "ghost"}
-                        onClick={() => setSelectedProjectKey(key)}
-                      >
-                        {project.title}
-                        <span className="ms-1 text-3xs text-muted-foreground tabular-nums">
-                          {counts.done}/{counts.total}
-                        </span>
-                      </Button>
-                    );
-                  })}
-                </div>
+            <WorkspacePageContainer width="full">
+              <div className="space-y-3">
+                {/* Live Smoothed Burndown + Recommended Model + Pace Gate */}
+                <CompactBurndownHeader
+                  now={now}
+                  modelFilter={modelFilter}
+                  onToggleModelFilter={(key) =>
+                    setModelFilter((prev) => (prev === key ? "all" : key))
+                  }
+                  queuePrefs={queuePrefs}
+                  onUpdateQueuePrefs={handleUpdateQueuePrefsSynced}
+                  paceDeltaMap={paceDeltaMap}
+                  hasLivePace={hasLivePace}
+                  smartQueueCount={smartQueueReadyCount}
+                  saving={saving}
+                  onSmartAutoQueue={
+                    smartQueueProjects.length > 0 ? () => void handleSmartAutoQueueAll() : null
+                  }
+                  onOpenFullBurndown={() => setView("burndown")}
+                />
 
-                {/* Live Burndown Pace Advisor */}
-                {rankedPace.length > 0 ? (
-                  <div className="grid gap-2 sm:grid-cols-3">
-                    {rankedPace.map((series, index) => {
-                      const delta = Math.round(series.biasDelta);
-                      const deltaText = delta >= 0 ? `+${delta}%` : `${delta}%`;
-                      const modelKey: RoadmapModelKey =
-                        series.driver === "codex"
-                          ? "astra"
-                          : series.driver === "antigravity"
-                            ? "gemini"
-                            : delta >= 15
-                              ? "claude-fable"
-                              : "claude-opus";
-                      return (
-                        <button
-                          key={series.id}
-                          type="button"
-                          onClick={() =>
-                            setModelFilter((prev) => (prev === modelKey ? "all" : modelKey))
-                          }
-                          className={cn(
-                            "flex items-center justify-between gap-2 rounded-lg border border-border bg-card/40 px-3 py-2 text-left transition-colors hover:bg-card/70",
-                            index === 0 && "border-foreground/25",
-                            modelFilter === modelKey && "ring-1 ring-foreground/40",
-                          )}
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <ProviderInstanceIcon
-                              driverKind={series.driver}
-                              displayName={series.shortLabel}
-                              iconClassName="size-3.5"
-                            />
-                            <div className="min-w-0">
-                              <div className="truncate text-xs font-medium text-foreground">
-                                {series.shortLabel}
-                              </div>
-                              <div className="text-3xs text-muted-foreground tabular-nums">
-                                <T>
-                                  Safe today: <Var>{Math.round(series.safeTodayPercent)}</Var>%
-                                </T>
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5 tabular-nums">
-                            {index === 0 ? (
-                              <span className="rounded bg-foreground/10 px-1.5 py-0.5 text-3xs font-medium text-foreground">
-                                <T>Top pick</T>
-                              </span>
-                            ) : null}
-                            <span className="text-xs font-medium text-foreground">{deltaText}</span>
-                          </div>
-                        </button>
-                      );
-                    })}
+                {/* Compact Live Queue Strip (quick pause/resume + jump to Queue Manager) */}
+                {queuePrefs.paused ||
+                activeQueueEntries.length > 0 ||
+                runningQueueEntries.length > 0 ||
+                stagedQueueEntries.length > 0 ? (
+                  <div
+                    className={cn(
+                      "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs",
+                      queuePrefs.paused
+                        ? "border-warning/40 bg-warning-surface"
+                        : "border-border bg-card/35",
+                    )}
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <ListOrderedIcon
+                        className={cn(
+                          "size-3.5 shrink-0",
+                          queuePrefs.paused ? "text-warning" : "text-primary",
+                        )}
+                      />
+                      <span className="font-semibold text-foreground">
+                        {queuePrefs.paused ? <T>Queue Paused</T> : <T>Execution Queue</T>}
+                      </span>
+                      <span className="text-3xs text-muted-foreground tabular-nums">
+                        <T>
+                          <Var>{runningQueueEntries.length}</Var> running ·{" "}
+                          <Var>{activeQueueEntries.length}</Var> queued ·{" "}
+                          <Var>{stagedQueueEntries.length}</Var> staged
+                        </T>
+                      </span>
+                      {orderedActiveQueue[0] ? (
+                        <span className="hidden truncate text-3xs text-muted-foreground sm:inline">
+                          <T>
+                            Next: <Var>{orderedActiveQueue[0].task.id}</Var>{" "}
+                            <Var>{orderedActiveQueue[0].task.title}</Var>
+                          </T>
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant={queuePrefs.paused ? "default" : "outline"}
+                        disabled={saving}
+                        onClick={() => void handleToggleQueuePaused(!queuePrefs.paused)}
+                      >
+                        {queuePrefs.paused ? (
+                          <>
+                            <PlayIcon className="size-3" />
+                            <T>Resume</T>
+                          </>
+                        ) : (
+                          <>
+                            <PauseIcon className="size-3" />
+                            <T>Pause</T>
+                          </>
+                        )}
+                      </Button>
+                      <Button size="xs" variant="secondary" onClick={() => setView("queue")}>
+                        <T>Manage queue →</T>
+                      </Button>
+                    </div>
                   </div>
                 ) : null}
 
-                {/* Live PC Resource Budget & Availability Mode */}
-                <div className="space-y-3 rounded-xl border border-border bg-card/30 px-3.5 py-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                        <span
-                          aria-hidden
-                          className="size-2 rounded-full"
-                          style={{
-                            backgroundColor:
-                              activePcMode.mode === "full"
-                                ? "#22c55e"
-                                : activePcMode.mode === "light-only"
-                                  ? "#f59e0b"
-                                  : "#f43f5e",
-                          }}
-                        />
-                        <CpuIcon className="size-3.5 text-muted-foreground" />
-                        <span>{m(PC_MODE_LABELS[activePcMode.mode])}</span>
-                        {activePcMode.activeBlock ? (
-                          <span className="rounded bg-muted px-1.5 py-0.5 text-3xs text-muted-foreground">
-                            {activePcMode.activeBlock.label}
-                          </span>
-                        ) : null}
-                      </div>
+                {/* Playtest Voice Notes Capture Drawer */}
+                {showPlaytestPanel && playtestProject ? (
+                  <PlaytestCapturePanel
+                    projects={liveProjects}
+                    activeProject={playtestProject}
+                    onSelectProject={(key) => {
+                      setPlaytestProjectKey(key);
+                      setSelectedProjectKey(key);
+                    }}
+                    onCreateTasks={handlePlaytestCreateTasks}
+                    onStartVoiceDiscussion={({ project, seedNotes }) =>
+                      handleStartVoiceDiscussion(project, seedNotes)
+                    }
+                    onClose={() => setShowPlaytestPanel(false)}
+                  />
+                ) : null}
 
-                      <div className="flex flex-wrap items-center gap-3 text-3xs text-muted-foreground tabular-nums">
-                        {(
-                          [
-                            {
-                              key: "cpu",
-                              label: gt`CPU`,
-                              used: runningUsage.cpu,
-                              cap: activePcMode.effectiveCapacity.cpu,
-                            },
-                            {
-                              key: "gpu",
-                              label: gt`GPU`,
-                              used: runningUsage.gpu,
-                              cap: activePcMode.effectiveCapacity.gpu,
-                            },
-                            {
-                              key: "ram",
-                              label: gt`RAM`,
-                              used: runningUsage.ram,
-                              cap: activePcMode.effectiveCapacity.ram,
-                            },
-                          ] as const
-                        ).map((meter) => {
-                          const pct =
-                            meter.cap > 0
-                              ? Math.min(100, Math.round((meter.used / meter.cap) * 100))
-                              : meter.used > 0
-                                ? 100
-                                : 0;
-                          const overloaded = meter.used > meter.cap;
-                          return (
-                            <div key={meter.key} className="flex items-center gap-1.5">
-                              <span>
-                                {meter.label} {meter.used}/{meter.cap}
-                              </span>
-                              <div className="h-1.5 w-14 overflow-hidden rounded-full bg-muted">
-                                <div
-                                  className={cn(
-                                    "h-full rounded-full transition-all",
-                                    overloaded ? "bg-destructive" : "bg-foreground/75",
-                                  )}
-                                  style={{ width: `${pct}%` }}
-                                />
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
+                {/* Creative Design Decisions Inbox */}
+                <DesignDecisionsInbox
+                  entries={pendingDecisionEntries}
+                  saving={saving}
+                  onAnswer={answerTaskDecision}
+                  onJumpToTask={jumpToTask}
+                />
 
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <ToggleGroup
-                        aria-label={gt`PC availability mode`}
-                        variant="segmented"
-                        value={[pcSettings.override]}
-                        onValueChange={(next) => {
-                          const val = next[0] as PcModeOverride | undefined;
-                          if (val) {
-                            updatePcSettings((prev) => ({ ...prev, override: val }));
-                          }
-                        }}
-                      >
-                        <Toggle value="auto">
-                          <T>Auto</T>
-                        </Toggle>
-                        <Toggle value="full">
-                          <T>Full</T>
-                        </Toggle>
-                        <Toggle value="light-only">
-                          <T>Light Only</T>
-                        </Toggle>
-                        <Toggle value="exclusive">
-                          <T>Exclusive</T>
-                        </Toggle>
-                      </ToggleGroup>
-                      <Button
-                        size="xs"
-                        variant={showScheduleDrawer ? "secondary" : "ghost"}
-                        onClick={() => setShowScheduleDrawer((prev) => !prev)}
-                      >
-                        <ClockIcon className="size-3" />
-                        <span>
-                          {enabledBlockCount > 0
-                            ? gt`Schedule (${{ count: enabledBlockCount }})`
-                            : gt`Schedule`}
-                        </span>
-                      </Button>
-                    </div>
-                  </div>
-
-                  {blockedTaskNotice ? (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-foreground">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <ShieldAlertIcon className="size-3.5 shrink-0 text-destructive" />
-                        <span className="truncate">
-                          <T>
-                            <Var>{blockedTaskNotice.task.id}</Var> held:{" "}
-                            <Var>{blockedTaskNotice.reason}</Var>
-                          </T>
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() => setBlockedTaskNotice(null)}
-                        >
-                          <T>Dismiss</T>
-                        </Button>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {showScheduleDrawer ? (
-                    <div className="space-y-3 border-t border-border pt-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="space-y-0.5">
-                          <div className="text-xs font-medium text-foreground">
-                            <T>PC Resource Capacity & Planned Windows</T>
-                          </div>
-                          <div className="text-3xs text-muted-foreground">
-                            <T>Task weights: Light (1/0/1) · Med Load (2/1/2) · Heavy (4/3/4)</T>
-                          </div>
+                {/* Live PC Resource Budget & Availability Mode (toggled from header PC pill) */}
+                {showPcBar || blockedTaskNotice ? (
+                  <div className="space-y-3 rounded-xl border border-border bg-card/30 px-3.5 py-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                          <span
+                            aria-hidden
+                            className="size-2 rounded-full"
+                            style={{
+                              backgroundColor:
+                                activePcMode.mode === "full"
+                                  ? "#22c55e"
+                                  : activePcMode.mode === "light-only"
+                                    ? "#f59e0b"
+                                    : "#f43f5e",
+                            }}
+                          />
+                          <CpuIcon className="size-3.5 text-muted-foreground" />
+                          <span>{m(PC_MODE_LABELS[activePcMode.mode])}</span>
+                          {activePcMode.activeBlock ? (
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-3xs text-muted-foreground">
+                              {activePcMode.activeBlock.label}
+                            </span>
+                          ) : null}
                         </div>
-                        <div className="flex flex-wrap items-center gap-2 text-3xs text-muted-foreground">
-                          <div className="flex items-center gap-1">
-                            {PC_CAPACITY_PRESETS.map((preset) => {
-                              const isMatch =
-                                pcSettings.capacity.cpu === preset.capacity.cpu &&
-                                pcSettings.capacity.gpu === preset.capacity.gpu &&
-                                pcSettings.capacity.ram === preset.capacity.ram;
-                              return (
-                                <Button
-                                  key={preset.id}
-                                  type="button"
-                                  size="xs"
-                                  variant={isMatch ? "secondary" : "ghost"}
-                                  onClick={() =>
-                                    updatePcSettings((prev) => ({
-                                      ...prev,
-                                      capacity: preset.capacity,
-                                    }))
-                                  }
-                                >
-                                  {m(preset.label)}
-                                </Button>
-                              );
-                            })}
-                          </div>
-                          <label className="flex items-center gap-1">
-                            <span>
-                              <T>CPU</T>
-                            </span>
-                            <input
-                              type="number"
-                              min={2}
-                              max={16}
-                              value={pcSettings.capacity.cpu}
-                              onChange={(event) => {
-                                const val = Math.max(
-                                  2,
-                                  Math.min(16, Number(event.target.value) || 6),
-                                );
-                                updatePcSettings((prev) => ({
-                                  ...prev,
-                                  capacity: { ...prev.capacity, cpu: val },
-                                }));
-                              }}
-                              className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
-                            />
-                          </label>
-                          <label className="flex items-center gap-1">
-                            <span>
-                              <T>GPU</T>
-                            </span>
-                            <input
-                              type="number"
-                              min={1}
-                              max={12}
-                              value={pcSettings.capacity.gpu}
-                              onChange={(event) => {
-                                const val = Math.max(
-                                  1,
-                                  Math.min(12, Number(event.target.value) || 4),
-                                );
-                                updatePcSettings((prev) => ({
-                                  ...prev,
-                                  capacity: { ...prev.capacity, gpu: val },
-                                }));
-                              }}
-                              className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
-                            />
-                          </label>
-                          <label className="flex items-center gap-1">
-                            <span>
-                              <T>RAM</T>
-                            </span>
-                            <input
-                              type="number"
-                              min={2}
-                              max={16}
-                              value={pcSettings.capacity.ram}
-                              onChange={(event) => {
-                                const val = Math.max(
-                                  2,
-                                  Math.min(16, Number(event.target.value) || 6),
-                                );
-                                updatePcSettings((prev) => ({
-                                  ...prev,
-                                  capacity: { ...prev.capacity, ram: val },
-                                }));
-                              }}
-                              className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
-                            />
-                          </label>
-                        </div>
-                      </div>
 
-                      {/* Compact 7-day 24h visual schedule preview */}
-                      <div className="space-y-1 rounded-lg border border-border/70 bg-background/40 px-2.5 py-2">
-                        <div className="flex items-center justify-between text-4xs text-muted-foreground">
-                          <span className="font-medium text-foreground">
-                            <T>Weekly PC Availability</T>
-                          </span>
-                          <div className="flex items-center gap-2.5">
-                            <span className="inline-flex items-center gap-1">
-                              <span
-                                aria-hidden
-                                className="size-1.5 rounded-full"
-                                style={{ backgroundColor: RESOURCE_PROFILE_META.medium.color }}
-                              />
-                              <T>Light Only</T>
-                            </span>
-                            <span className="inline-flex items-center gap-1">
-                              <span
-                                aria-hidden
-                                className="size-1.5 rounded-full"
-                                style={{ backgroundColor: RESOURCE_PROFILE_META.heavy.color }}
-                              />
-                              <T>PC Exclusive</T>
-                            </span>
-                            <span className="font-mono tabular-nums">00:00 - 24:00</span>
-                          </div>
-                        </div>
-                        <div className="space-y-1">
-                          {DAY_OF_WEEK_ORDER.map((day) => {
-                            const isToday = day === currentDayOfWeek;
-                            const segments: {
-                              readonly id: string;
-                              readonly leftPct: number;
-                              readonly widthPct: number;
-                              readonly mode: "light-only" | "exclusive";
-                            }[] = [];
-                            for (const block of pcSettings.blocks) {
-                              if (!block.enabled || block.startMinute === block.endMinute) continue;
-                              if (block.startMinute < block.endMinute) {
-                                if (block.days.includes(day)) {
-                                  segments.push({
-                                    id: `${block.id}-main`,
-                                    leftPct: (block.startMinute / 1440) * 100,
-                                    widthPct: ((block.endMinute - block.startMinute) / 1440) * 100,
-                                    mode: block.mode,
-                                  });
-                                }
-                              } else {
-                                if (block.days.includes(day)) {
-                                  segments.push({
-                                    id: `${block.id}-start`,
-                                    leftPct: (block.startMinute / 1440) * 100,
-                                    widthPct: ((1440 - block.startMinute) / 1440) * 100,
-                                    mode: block.mode,
-                                  });
-                                }
-                                const prevDay = ((day + 6) % 7) as DayOfWeek;
-                                if (block.days.includes(prevDay)) {
-                                  segments.push({
-                                    id: `${block.id}-wrap`,
-                                    leftPct: 0,
-                                    widthPct: (block.endMinute / 1440) * 100,
-                                    mode: block.mode,
-                                  });
-                                }
-                              }
-                            }
+                        <div className="flex flex-wrap items-center gap-3 text-3xs text-muted-foreground tabular-nums">
+                          {(
+                            [
+                              {
+                                key: "cpu",
+                                label: gt`CPU`,
+                                used: runningUsage.cpu,
+                                cap: activePcMode.effectiveCapacity.cpu,
+                              },
+                              {
+                                key: "gpu",
+                                label: gt`GPU`,
+                                used: runningUsage.gpu,
+                                cap: activePcMode.effectiveCapacity.gpu,
+                              },
+                              {
+                                key: "ram",
+                                label: gt`RAM`,
+                                used: runningUsage.ram,
+                                cap: activePcMode.effectiveCapacity.ram,
+                              },
+                            ] as const
+                          ).map((meter) => {
+                            const pct =
+                              meter.cap > 0
+                                ? Math.min(100, Math.round((meter.used / meter.cap) * 100))
+                                : meter.used > 0
+                                  ? 100
+                                  : 0;
+                            const overloaded = meter.used > meter.cap;
                             return (
-                              <div key={day} className="flex items-center gap-2">
-                                <span
-                                  className={cn(
-                                    "w-7 shrink-0 text-4xs tabular-nums",
-                                    isToday
-                                      ? "font-semibold text-foreground"
-                                      : "text-muted-foreground",
-                                  )}
-                                >
-                                  {m(DAY_SHORT_LABELS[day])}
+                              <div key={meter.key} className="flex items-center gap-1.5">
+                                <span>
+                                  {meter.label} {meter.used}/{meter.cap}
                                 </span>
-                                <div className="relative h-2 flex-1 overflow-hidden rounded-full bg-muted/70">
-                                  {segments.map((seg) => (
-                                    <div
-                                      key={seg.id}
-                                      className="absolute top-0 bottom-0 opacity-80"
-                                      style={{
-                                        left: `${seg.leftPct}%`,
-                                        width: `${Math.max(1, seg.widthPct)}%`,
-                                        backgroundColor:
-                                          seg.mode === "exclusive"
-                                            ? RESOURCE_PROFILE_META.heavy.color
-                                            : RESOURCE_PROFILE_META.medium.color,
-                                      }}
-                                    />
-                                  ))}
-                                  {isToday ? (
-                                    <div
-                                      aria-hidden
-                                      className="absolute top-0 bottom-0 w-0.5 bg-foreground"
-                                      style={{ left: `${(currentMinuteOfDay / 1440) * 100}%` }}
-                                    />
-                                  ) : null}
+                                <div className="h-1.5 w-14 overflow-hidden rounded-full bg-muted">
+                                  <div
+                                    className={cn(
+                                      "h-full rounded-full transition-all",
+                                      overloaded ? "bg-destructive" : "bg-foreground/75",
+                                    )}
+                                    style={{ width: `${pct}%` }}
+                                  />
                                 </div>
                               </div>
                             );
@@ -1411,259 +1799,539 @@ export function RoadmapPage() {
                         </div>
                       </div>
 
-                      {/* Inline-editable schedule blocks */}
-                      <div className="space-y-1.5">
-                        {pcSettings.blocks.map((block) => (
-                          <div
-                            key={block.id}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/50 px-2.5 py-1.5 text-xs"
-                          >
-                            <div className="flex min-w-0 flex-wrap items-center gap-2">
-                              <input
-                                type="checkbox"
-                                checked={block.enabled}
-                                aria-label={gt`Toggle ${{ label: block.label }}`}
-                                onChange={(event) => {
-                                  const checked = event.target.checked;
-                                  updatePcSettings((prev) => ({
-                                    ...prev,
-                                    blocks: prev.blocks.map((b) =>
-                                      b.id === block.id ? { ...b, enabled: checked } : b,
-                                    ),
-                                  }));
-                                }}
-                                className="size-3.5 accent-foreground"
-                              />
-                              <span
-                                className={cn(
-                                  "font-medium",
-                                  block.enabled ? "text-foreground" : "text-muted-foreground",
-                                )}
-                              >
-                                {block.label}
-                              </span>
-                              <Select
-                                value={block.mode}
-                                onValueChange={(value) => {
-                                  if (value === "light-only" || value === "exclusive") {
-                                    updatePcSettings((prev) => ({
-                                      ...prev,
-                                      blocks: prev.blocks.map((b) =>
-                                        b.id === block.id ? { ...b, mode: value } : b,
-                                      ),
-                                    }));
-                                  }
-                                }}
-                              >
-                                <SelectTrigger
-                                  aria-label={gt`Mode for ${{ label: block.label }}`}
-                                  size="xs"
-                                  variant="ghost"
-                                  className="w-auto min-w-0"
-                                >
-                                  <SelectValue>{m(PC_MODE_LABELS[block.mode])}</SelectValue>
-                                </SelectTrigger>
-                                <SelectPopup align="start" alignItemWithTrigger={false}>
-                                  <SelectItem value="exclusive">
-                                    {m(PC_MODE_LABELS.exclusive)}
-                                  </SelectItem>
-                                  <SelectItem value="light-only">
-                                    {m(PC_MODE_LABELS["light-only"])}
-                                  </SelectItem>
-                                </SelectPopup>
-                              </Select>
-                              <div className="flex items-center gap-1">
-                                <input
-                                  type="time"
-                                  value={formatMinutesAsTime(block.startMinute)}
-                                  aria-label={gt`Start time for ${{ label: block.label }}`}
-                                  onChange={(event) => {
-                                    const mins = parseTimeToMinutes(event.target.value);
-                                    if (mins !== null) {
-                                      updatePcSettings((prev) => ({
-                                        ...prev,
-                                        blocks: prev.blocks.map((b) =>
-                                          b.id === block.id ? { ...b, startMinute: mins } : b,
-                                        ),
-                                      }));
-                                    }
-                                  }}
-                                  className="h-6 rounded border border-border bg-background px-1 font-mono text-3xs text-foreground tabular-nums outline-none"
-                                />
-                                <span className="text-3xs text-muted-foreground">-</span>
-                                <input
-                                  type="time"
-                                  value={formatMinutesAsTime(block.endMinute)}
-                                  aria-label={gt`End time for ${{ label: block.label }}`}
-                                  onChange={(event) => {
-                                    const mins = parseTimeToMinutes(event.target.value);
-                                    if (mins !== null) {
-                                      updatePcSettings((prev) => ({
-                                        ...prev,
-                                        blocks: prev.blocks.map((b) =>
-                                          b.id === block.id ? { ...b, endMinute: mins } : b,
-                                        ),
-                                      }));
-                                    }
-                                  }}
-                                  className="h-6 rounded border border-border bg-background px-1 font-mono text-3xs text-foreground tabular-nums outline-none"
-                                />
-                              </div>
-                              <div className="flex items-center gap-0.5">
-                                {DAY_OF_WEEK_ORDER.map((day) => {
-                                  const active = block.days.includes(day);
-                                  return (
-                                    <Button
-                                      key={day}
-                                      type="button"
-                                      size="xs"
-                                      variant={active ? "secondary" : "ghost"}
-                                      onClick={() =>
-                                        updatePcSettings((prev) => ({
-                                          ...prev,
-                                          blocks: prev.blocks.map((b) =>
-                                            b.id === block.id
-                                              ? {
-                                                  ...b,
-                                                  days: b.days.includes(day)
-                                                    ? b.days.filter((d) => d !== day)
-                                                    : [...b.days, day],
-                                                }
-                                              : b,
-                                          ),
-                                        }))
-                                      }
-                                    >
-                                      {m(DAY_SHORT_LABELS[day])}
-                                    </Button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              aria-label={gt`Delete ${{ label: block.label }}`}
-                              onClick={() =>
-                                updatePcSettings((prev) => ({
-                                  ...prev,
-                                  blocks: prev.blocks.filter((b) => b.id !== block.id),
-                                }))
-                              }
-                            >
-                              <Trash2Icon className="size-3 text-muted-foreground" />
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-background/40 p-2">
-                        <input
-                          type="text"
-                          value={newBlockLabel}
-                          onChange={(event) => setNewBlockLabel(event.target.value)}
-                          placeholder={gt`Window label (e.g. Evening Gaming)`}
-                          className="h-7 min-w-36 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring"
-                        />
-                        <Select
-                          value={newBlockMode}
-                          onValueChange={(value) => {
-                            if (value === "light-only" || value === "exclusive") {
-                              setNewBlockMode(value);
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <ToggleGroup
+                          aria-label={gt`PC availability mode`}
+                          variant="segmented"
+                          value={[pcSettings.override]}
+                          onValueChange={(next) => {
+                            const val = next[0] as PcModeOverride | undefined;
+                            if (val) {
+                              updatePcSettings((prev) => ({ ...prev, override: val }));
                             }
                           }}
                         >
-                          <SelectTrigger
-                            aria-label={gt`Window mode`}
-                            size="xs"
-                            variant="default"
-                            className="w-auto min-w-0"
-                          >
-                            <SelectValue>{m(PC_MODE_LABELS[newBlockMode])}</SelectValue>
-                          </SelectTrigger>
-                          <SelectPopup align="start" alignItemWithTrigger={false}>
-                            <SelectItem value="exclusive">{m(PC_MODE_LABELS.exclusive)}</SelectItem>
-                            <SelectItem value="light-only">
-                              {m(PC_MODE_LABELS["light-only"])}
-                            </SelectItem>
-                          </SelectPopup>
-                        </Select>
-                        <input
-                          type="time"
-                          value={newBlockStart}
-                          aria-label={gt`Start time`}
-                          onChange={(event) => setNewBlockStart(event.target.value)}
-                          className="h-7 rounded-md border border-border bg-background px-1.5 text-xs text-foreground tabular-nums outline-none"
-                        />
-                        <span className="text-3xs text-muted-foreground">-</span>
-                        <input
-                          type="time"
-                          value={newBlockEnd}
-                          aria-label={gt`End time`}
-                          onChange={(event) => setNewBlockEnd(event.target.value)}
-                          className="h-7 rounded-md border border-border bg-background px-1.5 text-xs text-foreground tabular-nums outline-none"
-                        />
-                        <div className="flex flex-wrap items-center gap-1">
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => setNewBlockDays([1, 2, 3, 4, 5])}
-                          >
-                            <T>Weekdays</T>
-                          </Button>
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => setNewBlockDays([0, 6])}
-                          >
-                            <T>Weekends</T>
-                          </Button>
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => setNewBlockDays([0, 1, 2, 3, 4, 5, 6])}
-                          >
-                            <T>Every day</T>
-                          </Button>
-                        </div>
-                        <div className="flex items-center gap-0.5">
-                          {DAY_OF_WEEK_ORDER.map((day) => {
-                            const active = newBlockDays.includes(day);
-                            return (
-                              <Button
-                                key={day}
-                                type="button"
-                                size="xs"
-                                variant={active ? "secondary" : "ghost"}
-                                onClick={() =>
-                                  setNewBlockDays((prev) =>
-                                    prev.includes(day)
-                                      ? prev.filter((d) => d !== day)
-                                      : [...prev, day],
-                                  )
-                                }
-                              >
-                                {m(DAY_SHORT_LABELS[day])}
-                              </Button>
-                            );
-                          })}
-                        </div>
+                          <Toggle value="auto">
+                            <T>Auto</T>
+                          </Toggle>
+                          <Toggle value="full">
+                            <T>Full</T>
+                          </Toggle>
+                          <Toggle value="light-only">
+                            <T>Light Only</T>
+                          </Toggle>
+                          <Toggle value="exclusive">
+                            <T>Exclusive</T>
+                          </Toggle>
+                        </ToggleGroup>
                         <Button
-                          type="button"
                           size="xs"
-                          variant="default"
-                          onClick={handleAddScheduleBlock}
+                          variant={showScheduleDrawer ? "secondary" : "ghost"}
+                          onClick={() => setShowScheduleDrawer((prev) => !prev)}
                         >
-                          <PlusIcon className="size-3" />
-                          <T>Add window</T>
+                          <ClockIcon className="size-3" />
+                          <span>
+                            {enabledBlockCount > 0
+                              ? gt`Schedule (${{ count: enabledBlockCount }})`
+                              : gt`Schedule`}
+                          </span>
                         </Button>
                       </div>
                     </div>
-                  ) : null}
-                </div>
+
+                    {blockedTaskNotice ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-foreground">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <ShieldAlertIcon className="size-3.5 shrink-0 text-destructive" />
+                          <span className="truncate">
+                            <T>
+                              <Var>{blockedTaskNotice.task.id}</Var> held:{" "}
+                              <Var>{blockedTaskNotice.reason}</Var>
+                            </T>
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => setBlockedTaskNotice(null)}
+                          >
+                            <T>Dismiss</T>
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {showScheduleDrawer ? (
+                      <div className="space-y-3 border-t border-border pt-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="space-y-0.5">
+                            <div className="text-xs font-medium text-foreground">
+                              <T>PC Resource Capacity & Planned Windows</T>
+                            </div>
+                            <div className="text-3xs text-muted-foreground">
+                              <T>Task weights: Light (1/0/1) · Med Load (2/1/2) · Heavy (4/3/4)</T>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-3xs text-muted-foreground">
+                            <div className="flex items-center gap-1">
+                              {PC_CAPACITY_PRESETS.map((preset) => {
+                                const isMatch =
+                                  pcSettings.capacity.cpu === preset.capacity.cpu &&
+                                  pcSettings.capacity.gpu === preset.capacity.gpu &&
+                                  pcSettings.capacity.ram === preset.capacity.ram;
+                                return (
+                                  <Button
+                                    key={preset.id}
+                                    type="button"
+                                    size="xs"
+                                    variant={isMatch ? "secondary" : "ghost"}
+                                    onClick={() =>
+                                      updatePcSettings((prev) => ({
+                                        ...prev,
+                                        capacity: preset.capacity,
+                                      }))
+                                    }
+                                  >
+                                    {m(preset.label)}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                            <label className="flex items-center gap-1">
+                              <span>
+                                <T>CPU</T>
+                              </span>
+                              <input
+                                type="number"
+                                min={2}
+                                max={16}
+                                value={pcSettings.capacity.cpu}
+                                onChange={(event) => {
+                                  const val = Math.max(
+                                    2,
+                                    Math.min(16, Number(event.target.value) || 6),
+                                  );
+                                  updatePcSettings((prev) => ({
+                                    ...prev,
+                                    capacity: { ...prev.capacity, cpu: val },
+                                  }));
+                                }}
+                                className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1">
+                              <span>
+                                <T>GPU</T>
+                              </span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={12}
+                                value={pcSettings.capacity.gpu}
+                                onChange={(event) => {
+                                  const val = Math.max(
+                                    1,
+                                    Math.min(12, Number(event.target.value) || 4),
+                                  );
+                                  updatePcSettings((prev) => ({
+                                    ...prev,
+                                    capacity: { ...prev.capacity, gpu: val },
+                                  }));
+                                }}
+                                className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1">
+                              <span>
+                                <T>RAM</T>
+                              </span>
+                              <input
+                                type="number"
+                                min={2}
+                                max={16}
+                                value={pcSettings.capacity.ram}
+                                onChange={(event) => {
+                                  const val = Math.max(
+                                    2,
+                                    Math.min(16, Number(event.target.value) || 6),
+                                  );
+                                  updatePcSettings((prev) => ({
+                                    ...prev,
+                                    capacity: { ...prev.capacity, ram: val },
+                                  }));
+                                }}
+                                className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
+                              />
+                            </label>
+                          </div>
+                        </div>
+
+                        {/* Compact 7-day 24h visual schedule preview */}
+                        <div className="space-y-1 rounded-lg border border-border/70 bg-background/40 px-2.5 py-2">
+                          <div className="flex items-center justify-between text-4xs text-muted-foreground">
+                            <span className="font-medium text-foreground">
+                              <T>Weekly PC Availability</T>
+                            </span>
+                            <div className="flex items-center gap-2.5">
+                              <span className="inline-flex items-center gap-1">
+                                <span
+                                  aria-hidden
+                                  className="size-1.5 rounded-full"
+                                  style={{ backgroundColor: RESOURCE_PROFILE_META.medium.color }}
+                                />
+                                <T>Light Only</T>
+                              </span>
+                              <span className="inline-flex items-center gap-1">
+                                <span
+                                  aria-hidden
+                                  className="size-1.5 rounded-full"
+                                  style={{ backgroundColor: RESOURCE_PROFILE_META.heavy.color }}
+                                />
+                                <T>PC Exclusive</T>
+                              </span>
+                              <span className="font-mono tabular-nums">00:00 - 24:00</span>
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            {DAY_OF_WEEK_ORDER.map((day) => {
+                              const isToday = day === currentDayOfWeek;
+                              const segments: {
+                                readonly id: string;
+                                readonly leftPct: number;
+                                readonly widthPct: number;
+                                readonly mode: "light-only" | "exclusive";
+                              }[] = [];
+                              for (const block of pcSettings.blocks) {
+                                if (!block.enabled || block.startMinute === block.endMinute)
+                                  continue;
+                                if (block.startMinute < block.endMinute) {
+                                  if (block.days.includes(day)) {
+                                    segments.push({
+                                      id: `${block.id}-main`,
+                                      leftPct: (block.startMinute / 1440) * 100,
+                                      widthPct:
+                                        ((block.endMinute - block.startMinute) / 1440) * 100,
+                                      mode: block.mode,
+                                    });
+                                  }
+                                } else {
+                                  if (block.days.includes(day)) {
+                                    segments.push({
+                                      id: `${block.id}-start`,
+                                      leftPct: (block.startMinute / 1440) * 100,
+                                      widthPct: ((1440 - block.startMinute) / 1440) * 100,
+                                      mode: block.mode,
+                                    });
+                                  }
+                                  const prevDay = ((day + 6) % 7) as DayOfWeek;
+                                  if (block.days.includes(prevDay)) {
+                                    segments.push({
+                                      id: `${block.id}-wrap`,
+                                      leftPct: 0,
+                                      widthPct: (block.endMinute / 1440) * 100,
+                                      mode: block.mode,
+                                    });
+                                  }
+                                }
+                              }
+                              return (
+                                <div key={day} className="flex items-center gap-2">
+                                  <span
+                                    className={cn(
+                                      "w-7 shrink-0 text-4xs tabular-nums",
+                                      isToday
+                                        ? "font-semibold text-foreground"
+                                        : "text-muted-foreground",
+                                    )}
+                                  >
+                                    {m(DAY_SHORT_LABELS[day])}
+                                  </span>
+                                  <div className="relative h-2 flex-1 overflow-hidden rounded-full bg-muted/70">
+                                    {segments.map((seg) => (
+                                      <div
+                                        key={seg.id}
+                                        className="absolute top-0 bottom-0 opacity-80"
+                                        style={{
+                                          left: `${seg.leftPct}%`,
+                                          width: `${Math.max(1, seg.widthPct)}%`,
+                                          backgroundColor:
+                                            seg.mode === "exclusive"
+                                              ? RESOURCE_PROFILE_META.heavy.color
+                                              : RESOURCE_PROFILE_META.medium.color,
+                                        }}
+                                      />
+                                    ))}
+                                    {isToday ? (
+                                      <div
+                                        aria-hidden
+                                        className="absolute top-0 bottom-0 w-0.5 bg-foreground"
+                                        style={{ left: `${(currentMinuteOfDay / 1440) * 100}%` }}
+                                      />
+                                    ) : null}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Inline-editable schedule blocks */}
+                        <div className="space-y-1.5">
+                          {pcSettings.blocks.map((block) => (
+                            <div
+                              key={block.id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/50 px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  checked={block.enabled}
+                                  aria-label={gt`Toggle ${{ label: block.label }}`}
+                                  onChange={(event) => {
+                                    const checked = event.target.checked;
+                                    updatePcSettings((prev) => ({
+                                      ...prev,
+                                      blocks: prev.blocks.map((b) =>
+                                        b.id === block.id ? { ...b, enabled: checked } : b,
+                                      ),
+                                    }));
+                                  }}
+                                  className="size-3.5 accent-foreground"
+                                />
+                                <span
+                                  className={cn(
+                                    "font-medium",
+                                    block.enabled ? "text-foreground" : "text-muted-foreground",
+                                  )}
+                                >
+                                  {block.label}
+                                </span>
+                                <Select
+                                  value={block.mode}
+                                  onValueChange={(value) => {
+                                    if (value === "light-only" || value === "exclusive") {
+                                      updatePcSettings((prev) => ({
+                                        ...prev,
+                                        blocks: prev.blocks.map((b) =>
+                                          b.id === block.id ? { ...b, mode: value } : b,
+                                        ),
+                                      }));
+                                    }
+                                  }}
+                                >
+                                  <SelectTrigger
+                                    aria-label={gt`Mode for ${{ label: block.label }}`}
+                                    size="xs"
+                                    variant="ghost"
+                                    className="w-auto min-w-0"
+                                  >
+                                    <SelectValue>{m(PC_MODE_LABELS[block.mode])}</SelectValue>
+                                  </SelectTrigger>
+                                  <SelectPopup align="start" alignItemWithTrigger={false}>
+                                    <SelectItem value="exclusive">
+                                      {m(PC_MODE_LABELS.exclusive)}
+                                    </SelectItem>
+                                    <SelectItem value="light-only">
+                                      {m(PC_MODE_LABELS["light-only"])}
+                                    </SelectItem>
+                                  </SelectPopup>
+                                </Select>
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="time"
+                                    value={formatMinutesAsTime(block.startMinute)}
+                                    aria-label={gt`Start time for ${{ label: block.label }}`}
+                                    onChange={(event) => {
+                                      const mins = parseTimeToMinutes(event.target.value);
+                                      if (mins !== null) {
+                                        updatePcSettings((prev) => ({
+                                          ...prev,
+                                          blocks: prev.blocks.map((b) =>
+                                            b.id === block.id ? { ...b, startMinute: mins } : b,
+                                          ),
+                                        }));
+                                      }
+                                    }}
+                                    className="h-6 rounded border border-border bg-background px-1 font-mono text-3xs text-foreground tabular-nums outline-none"
+                                  />
+                                  <span className="text-3xs text-muted-foreground">-</span>
+                                  <input
+                                    type="time"
+                                    value={formatMinutesAsTime(block.endMinute)}
+                                    aria-label={gt`End time for ${{ label: block.label }}`}
+                                    onChange={(event) => {
+                                      const mins = parseTimeToMinutes(event.target.value);
+                                      if (mins !== null) {
+                                        updatePcSettings((prev) => ({
+                                          ...prev,
+                                          blocks: prev.blocks.map((b) =>
+                                            b.id === block.id ? { ...b, endMinute: mins } : b,
+                                          ),
+                                        }));
+                                      }
+                                    }}
+                                    className="h-6 rounded border border-border bg-background px-1 font-mono text-3xs text-foreground tabular-nums outline-none"
+                                  />
+                                </div>
+                                <div className="flex items-center gap-0.5">
+                                  {DAY_OF_WEEK_ORDER.map((day) => {
+                                    const active = block.days.includes(day);
+                                    return (
+                                      <Button
+                                        key={day}
+                                        type="button"
+                                        size="xs"
+                                        variant={active ? "secondary" : "ghost"}
+                                        onClick={() =>
+                                          updatePcSettings((prev) => ({
+                                            ...prev,
+                                            blocks: prev.blocks.map((b) =>
+                                              b.id === block.id
+                                                ? {
+                                                    ...b,
+                                                    days: b.days.includes(day)
+                                                      ? b.days.filter((d) => d !== day)
+                                                      : [...b.days, day],
+                                                  }
+                                                : b,
+                                            ),
+                                          }))
+                                        }
+                                      >
+                                        {m(DAY_SHORT_LABELS[day])}
+                                      </Button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                              <Button
+                                size="icon-xs"
+                                variant="ghost"
+                                aria-label={gt`Delete ${{ label: block.label }}`}
+                                onClick={() =>
+                                  updatePcSettings((prev) => ({
+                                    ...prev,
+                                    blocks: prev.blocks.filter((b) => b.id !== block.id),
+                                  }))
+                                }
+                              >
+                                <Trash2Icon className="size-3 text-muted-foreground" />
+                              </Button>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-background/40 p-2">
+                          <input
+                            type="text"
+                            value={newBlockLabel}
+                            onChange={(event) => setNewBlockLabel(event.target.value)}
+                            placeholder={gt`Window label (e.g. Evening Gaming)`}
+                            className="h-7 min-w-36 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring"
+                          />
+                          <Select
+                            value={newBlockMode}
+                            onValueChange={(value) => {
+                              if (value === "light-only" || value === "exclusive") {
+                                setNewBlockMode(value);
+                              }
+                            }}
+                          >
+                            <SelectTrigger
+                              aria-label={gt`Window mode`}
+                              size="xs"
+                              variant="default"
+                              className="w-auto min-w-0"
+                            >
+                              <SelectValue>{m(PC_MODE_LABELS[newBlockMode])}</SelectValue>
+                            </SelectTrigger>
+                            <SelectPopup align="start" alignItemWithTrigger={false}>
+                              <SelectItem value="exclusive">
+                                {m(PC_MODE_LABELS.exclusive)}
+                              </SelectItem>
+                              <SelectItem value="light-only">
+                                {m(PC_MODE_LABELS["light-only"])}
+                              </SelectItem>
+                            </SelectPopup>
+                          </Select>
+                          <input
+                            type="time"
+                            value={newBlockStart}
+                            aria-label={gt`Start time`}
+                            onChange={(event) => setNewBlockStart(event.target.value)}
+                            className="h-7 rounded-md border border-border bg-background px-1.5 text-xs text-foreground tabular-nums outline-none"
+                          />
+                          <span className="text-3xs text-muted-foreground">-</span>
+                          <input
+                            type="time"
+                            value={newBlockEnd}
+                            aria-label={gt`End time`}
+                            onChange={(event) => setNewBlockEnd(event.target.value)}
+                            className="h-7 rounded-md border border-border bg-background px-1.5 text-xs text-foreground tabular-nums outline-none"
+                          />
+                          <div className="flex flex-wrap items-center gap-1">
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => setNewBlockDays([1, 2, 3, 4, 5])}
+                            >
+                              <T>Weekdays</T>
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => setNewBlockDays([0, 6])}
+                            >
+                              <T>Weekends</T>
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => setNewBlockDays([0, 1, 2, 3, 4, 5, 6])}
+                            >
+                              <T>Every day</T>
+                            </Button>
+                          </div>
+                          <div className="flex items-center gap-0.5">
+                            {DAY_OF_WEEK_ORDER.map((day) => {
+                              const active = newBlockDays.includes(day);
+                              return (
+                                <Button
+                                  key={day}
+                                  type="button"
+                                  size="xs"
+                                  variant={active ? "secondary" : "ghost"}
+                                  onClick={() =>
+                                    setNewBlockDays((prev) =>
+                                      prev.includes(day)
+                                        ? prev.filter((d) => d !== day)
+                                        : [...prev, day],
+                                    )
+                                  }
+                                >
+                                  {m(DAY_SHORT_LABELS[day])}
+                                </Button>
+                              );
+                            })}
+                          </div>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="default"
+                            onClick={handleAddScheduleBlock}
+                          >
+                            <PlusIcon className="size-3" />
+                            <T>Add window</T>
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 {/* Inline Add Task Form (writes directly to <repo>/ROADMAP.json) */}
                 {addingTask && effectiveDraftProject && effectiveDraftDoc ? (
@@ -1881,8 +2549,164 @@ export function RoadmapPage() {
                   </form>
                 ) : null}
 
-                {/* Filter Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                {/* Filter, Ordering, Layout & Category Bar */}
+                <div className="space-y-2 rounded-xl border border-border bg-card/25 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <ToggleGroup
+                        aria-label={gt`Task layout`}
+                        variant="segmented"
+                        value={[taskLayout]}
+                        onValueChange={(vals) => {
+                          const v = vals[0];
+                          if (v === "board" || v === "grid" || v === "diagram") setTaskLayout(v);
+                        }}
+                      >
+                        <Toggle value="board">
+                          <Columns3Icon className="size-3" />
+                          <T>Board</T>
+                        </Toggle>
+                        <Toggle value="grid">
+                          <LayoutGridIcon className="size-3" />
+                          <T>Grid</T>
+                        </Toggle>
+                        <Toggle value="diagram">
+                          <LayersIcon className="size-3" />
+                          <T>Map</T>
+                        </Toggle>
+                      </ToggleGroup>
+
+                      {taskLayout !== "diagram" ? (
+                        <Select
+                          value={groupBy}
+                          onValueChange={(value) => {
+                            if (
+                              value === "category" ||
+                              value === "status" ||
+                              value === "milestone" ||
+                              value === "model" ||
+                              value === "flat"
+                            ) {
+                              setGroupBy(value);
+                            }
+                          }}
+                        >
+                          <SelectTrigger
+                            aria-label={gt`Group tasks by`}
+                            size="xs"
+                            variant="default"
+                            className="w-auto min-w-0"
+                          >
+                            <SelectValue>
+                              {groupBy === "category"
+                                ? gt`Lanes: Category`
+                                : groupBy === "status"
+                                  ? gt`Lanes: Status`
+                                  : groupBy === "milestone"
+                                    ? gt`Lanes: Milestone`
+                                    : groupBy === "model"
+                                      ? gt`Lanes: Model`
+                                      : gt`Flat grid`}
+                            </SelectValue>
+                          </SelectTrigger>
+                          <SelectPopup align="start" alignItemWithTrigger={false}>
+                            <SelectItem value="category">{gt`By Category`}</SelectItem>
+                            <SelectItem value="status">{gt`By Status / Phase`}</SelectItem>
+                            <SelectItem value="milestone">{gt`By Milestone`}</SelectItem>
+                            <SelectItem value="model">{gt`By Model`}</SelectItem>
+                            <SelectItem value="flat">{gt`Flat grid (global sort)`}</SelectItem>
+                          </SelectPopup>
+                        </Select>
+                      ) : null}
+
+                      <div className="flex items-center gap-1">
+                        <Select
+                          value={sortKey}
+                          onValueChange={(value) => {
+                            if (TASK_SORT_OPTIONS.some((o) => o.key === value)) {
+                              setSortKey(value as TaskSortKey);
+                            }
+                          }}
+                        >
+                          <SelectTrigger
+                            aria-label={gt`Order tasks by`}
+                            size="xs"
+                            variant="default"
+                            className="w-auto min-w-0"
+                          >
+                            <SelectValue>
+                              {gt`Order: ${{
+                                label: m(
+                                  TASK_SORT_OPTIONS.find((o) => o.key === sortKey)?.label ??
+                                    TASK_SORT_OPTIONS[0]!.label,
+                                ),
+                              }}`}
+                            </SelectValue>
+                          </SelectTrigger>
+                          <SelectPopup align="start" alignItemWithTrigger={false}>
+                            {TASK_SORT_OPTIONS.map((opt) => (
+                              <SelectItem key={opt.key} value={opt.key}>
+                                {m(opt.label)}
+                              </SelectItem>
+                            ))}
+                          </SelectPopup>
+                        </Select>
+                        {sortKey !== "smart" ? (
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            onClick={() => setSortDir((d) => (d === "desc" ? "asc" : "desc"))}
+                            aria-label={gt`Toggle sort direction`}
+                            title={sortDir === "desc" ? gt`Descending` : gt`Ascending`}
+                          >
+                            <ArrowDownUpIcon className="size-3" />
+                          </Button>
+                        ) : null}
+                      </div>
+
+                      <Button
+                        size="xs"
+                        variant={fitsBudgetOnly ? "secondary" : "outline"}
+                        onClick={() => setFitsBudgetOnly((prev) => !prev)}
+                      >
+                        <CpuIcon className="size-3" />
+                        <T>Fits budget</T>
+                      </Button>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {taskLayout !== "diagram" && expandedTaskIds.size > 0 ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => setExpandedTaskIds(new Set())}
+                        >
+                          <T>Collapse all</T>
+                        </Button>
+                      ) : null}
+                      <div className="relative">
+                        <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(event) => setSearchQuery(event.target.value)}
+                          placeholder={gt`Search goals, categories & tasks...`}
+                          className="h-7 w-52 rounded-md border border-border bg-background pr-7 pl-8 text-xs text-foreground outline-none focus:border-ring"
+                        />
+                        {searchQuery ? (
+                          <button
+                            type="button"
+                            onClick={() => setSearchQuery("")}
+                            aria-label={gt`Clear search text`}
+                            className="absolute top-1/2 right-1.5 flex size-4 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            <XIcon className="size-3" />
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="flex flex-wrap items-center gap-2">
                     <ToggleGroup
                       aria-label={gt`Status filter`}
@@ -1895,6 +2719,15 @@ export function RoadmapPage() {
                     >
                       <Toggle value="active">
                         <T>Active</T>
+                      </Toggle>
+                      <Toggle value="decisions">
+                        <CompassIcon className="size-3" />
+                        <T>Decisions</T>
+                        {pendingDecisionEntries.length > 0 ? (
+                          <span className="ms-1 rounded-full bg-amber-500/20 px-1 text-4xs text-amber-600 dark:text-amber-400 tabular-nums">
+                            {pendingDecisionEntries.length}
+                          </span>
+                        ) : null}
                       </Toggle>
                       <Toggle value="approved">
                         <T>Approved</T>
@@ -1937,435 +2770,754 @@ export function RoadmapPage() {
                         </Toggle>
                       ))}
                     </ToggleGroup>
-
-                    <Button
-                      size="xs"
-                      variant={fitsBudgetOnly ? "secondary" : "outline"}
-                      onClick={() => setFitsBudgetOnly((prev) => !prev)}
-                    >
-                      <CpuIcon className="size-3" />
-                      <T>Fits budget</T>
-                    </Button>
                   </div>
 
-                  <div className="relative">
-                    <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(event) => setSearchQuery(event.target.value)}
-                      placeholder={gt`Search goals & tasks...`}
-                      className="h-7 w-44 rounded-md border border-border bg-background pr-2.5 pl-8 text-xs text-foreground outline-none focus:border-ring"
-                    />
-                  </div>
+                  {/* Category Filter Pills */}
+                  {sortedCategories.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setCategoryFilter("all")}
+                        className={cn(
+                          "rounded-full border px-2 py-0.5 text-4xs font-medium transition-colors",
+                          categoryFilter === "all"
+                            ? "border-foreground/30 bg-foreground/10 text-foreground"
+                            : "border-border bg-background/50 text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        <T>All categories</T>
+                      </button>
+                      {sortedCategories.map(([cat, count]) => {
+                        const color = categoryAccentColor(cat);
+                        const active = categoryFilter === cat;
+                        return (
+                          <button
+                            key={cat}
+                            type="button"
+                            onClick={() =>
+                              setCategoryFilter((prev) => (prev === cat ? "all" : cat))
+                            }
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-4xs font-medium capitalize transition-colors",
+                              active
+                                ? "border-foreground/35 bg-foreground/10 text-foreground"
+                                : "border-border bg-background/50 text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            <span
+                              aria-hidden
+                              className="size-1.5 rounded-full"
+                              style={{ backgroundColor: color }}
+                            />
+                            <span>{cat}</span>
+                            <span className="text-muted-foreground tabular-nums">{count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                 </div>
 
-                {/* Project -> Milestone -> Readable Task Cards */}
-                <div className="space-y-6">
-                  {visibleProjects.map((project) => {
-                    const pKey = projectKeyOf(project);
-                    const doc = docsByProject[pKey];
-                    if (!doc) return null;
-                    const candidates = doc.milestones
-                      .filter((m) => !collapsedMilestones.has(pKey + ":" + m.id))
-                      .flatMap((m) =>
-                        m.tasks.filter(
-                          (t) =>
-                            t.status === "todo" &&
-                            !busy.includes(t) &&
-                            matchesTaskFilter(t, doc.projectName, m.title),
-                        ),
+                {/* Interactive Category Map Diagram OR Compact Expandable Task List */}
+                {taskLayout === "diagram" ? (
+                  <CategoryDiagramView
+                    projects={visibleProjects}
+                    docsByProject={docsByProject}
+                    matchesFilter={matchesTaskFilter}
+                    busyTasks={busy}
+                    now={now}
+                    saving={saving}
+                    paceDeltaMap={paceDeltaMap}
+                    hasLivePace={hasLivePace}
+                    paceOnly={queuePrefs.paceOnly}
+                    onSelectTask={jumpToTask}
+                    onFilterCategory={(category) => {
+                      setCategoryFilter(category);
+                      setTaskLayout("board");
+                    }}
+                    onQuickQueueTask={(project, task) => void decideStarts(project, [task], true)}
+                    onQuickQueueCluster={(project, tasks) =>
+                      void decideStarts(project, tasks, true)
+                    }
+                    onAskPmToSplitCategory={(project, category) => {
+                      setSelectedProjectKey(projectKeyOf(project));
+                      setShowPmPane(true);
+                      setPendingPmPrompt(
+                        `Review the "${category}" category in ${project.title}'s ROADMAP.json: check if tasks should be split into smaller sub-categories, flag any creative choices in decisions[], and suggest the cleanest execution order.`,
                       );
-                    const eligible = candidates.filter(
-                      (t) => !scheduled(t, now) && !autoStartIssue(t),
-                    );
-                    const chosen = candidates.filter((t) =>
-                      selectedTasks.has(selectionKey(pKey, t)),
-                    );
-                    const approving = chosen.filter(
-                      (t) => !scheduled(t, now) && !autoStartIssue(t),
-                    );
-                    const revoking = chosen.filter((t) => scheduled(t, now));
-                    const stagedApproved = jobs(project)
-                      .filter(
+                    }}
+                  />
+                ) : (
+                  <div className="space-y-5">
+                    {visibleProjects.map((project) => {
+                      const pKey = projectKeyOf(project);
+                      const doc = docsByProject[pKey];
+                      if (!doc) return null;
+                      const projectTasks = jobs(project);
+                      const milestoneByTaskId = new Map<string, RoadmapMilestone>();
+                      const milestoneTitleByTaskId = new Map<string, string>();
+                      for (const ms of doc.milestones) {
+                        for (const t of ms.tasks) {
+                          milestoneByTaskId.set(t.id, ms);
+                          milestoneTitleByTaskId.set(t.id, ms.title);
+                        }
+                      }
+
+                      const visibleEntries = doc.milestones.flatMap((ms) =>
+                        ms.tasks
+                          .filter((t) => matchesTaskFilter(t, doc.projectName, ms.title))
+                          .map((task) => ({ task, milestone: ms })),
+                      );
+                      const candidates = visibleEntries
+                        .filter(
+                          ({ task, milestone }) =>
+                            task.status === "todo" &&
+                            !busy.includes(task) &&
+                            (groupBy !== "milestone" ||
+                              !collapsedMilestones.has(pKey + ":" + milestone.id)),
+                        )
+                        .map((e) => e.task);
+                      const eligible = candidates.filter(
                         (t) =>
-                          phaseOf(t) === "approved" &&
                           !scheduled(t, now) &&
-                          !busy.includes(t) &&
-                          !autoStartIssue(t),
-                      )
-                      .toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
-                    return (
-                      <section key={pKey} className="space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <h2 className="text-base font-semibold">{doc.projectName}</h2>
-                          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                            <span>
-                              <T>
-                                <Var>{stagedApproved.length}</Var> approved ·{" "}
-                                <Var>{jobs(project).filter((t) => scheduled(t, now)).length}</Var>{" "}
-                                auto-queued
-                              </T>
-                            </span>
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              onClick={() => syncDecisionsToPm(project, doc)}
-                            >
-                              <BotIcon className="size-3" />
-                              <T>Sync to PM</T>
-                            </Button>
-                          </div>
-                        </div>
-                        {stagedApproved.length > 0 && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-foreground/20 bg-card/60 px-3 py-2 text-xs">
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="font-medium text-foreground">
+                          !autoStartIssue(t) &&
+                          (!queuePrefs.paceOnly ||
+                            isModelAbovePaceTarget(t.model, paceDeltaMap, hasLivePace)),
+                      );
+                      const chosen = candidates.filter((t) =>
+                        selectedTasks.has(selectionKey(pKey, t)),
+                      );
+                      const approving = chosen.filter(
+                        (t) => !scheduled(t, now) && !autoStartIssue(t),
+                      );
+                      const revoking = chosen.filter((t) => scheduled(t, now));
+                      const stagedApproved = projectTasks
+                        .filter(
+                          (t) =>
+                            phaseOf(t) === "approved" &&
+                            !scheduled(t, now) &&
+                            !busy.includes(t) &&
+                            !autoStartIssue(t),
+                        )
+                        .toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+                      const stagedAbovePace = stagedApproved.filter(
+                        (t) =>
+                          !queuePrefs.paceOnly ||
+                          isModelAbovePaceTarget(t.model, paceDeltaMap, hasLivePace),
+                      );
+
+                      const renderTile = (
+                        task: RoadmapTask,
+                        milestone: RoadmapMilestone,
+                        showCategoryBadge = true,
+                      ) => {
+                        const checkKey = selectionKey(pKey, task);
+                        const taskExpandKey = `${pKey}:${task.id}`;
+                        const admission = evaluateTaskAdmission({
+                          taskProfile: task.resourceProfile,
+                          runningUsage,
+                          activeMode: activePcMode,
+                        });
+                        return (
+                          <CompactTaskTile
+                            key={task.id}
+                            project={project}
+                            milestoneTitle={milestone.title}
+                            task={task}
+                            allProjectTasks={projectTasks}
+                            busyTasks={busy}
+                            now={now}
+                            saving={saving}
+                            launching={launchingId !== null}
+                            expanded={expandedTaskIds.has(taskExpandKey)}
+                            checked={selectedTasks.has(checkKey)}
+                            activityLabel={activity(project, task)}
+                            admissionReason={admission.reason}
+                            paceDeltaMap={paceDeltaMap}
+                            hasLivePace={hasLivePace}
+                            paceOnly={queuePrefs.paceOnly}
+                            quotaMap={quotaMap}
+                            showCategoryBadge={showCategoryBadge}
+                            onToggleExpand={() => toggleTaskExpand(taskExpandKey)}
+                            onToggleCheck={() =>
+                              setSelectedTasks((prev) => {
+                                const n = new Set(prev);
+                                if (n.has(checkKey)) n.delete(checkKey);
+                                else n.add(checkKey);
+                                return n;
+                              })
+                            }
+                            onChangeTask={(fn) => changeTask(project, task, fn)}
+                            onAnswerDecision={(decisionId, answer) =>
+                              answerTaskDecision(project, task, decisionId, answer)
+                            }
+                            onUpdateSettings={(patch) => changeSettings(project, task, patch)}
+                            onTriage={(decision) => void triageTask(project, task, decision)}
+                            onDecideStart={(approve) => void decideStarts(project, [task], approve)}
+                            onKickOff={() => void handleKickOff(project, milestone, task)}
+                            onAskPm={() => handleAskPmAboutTask(project, task)}
+                            onRemove={() => void handleDeleteTask(project, milestone.id, task.id)}
+                          />
+                        );
+                      };
+
+                      // Build grouped lanes/sections based on `groupBy`
+                      const groups: {
+                        readonly key: string;
+                        readonly title: string;
+                        readonly categoryId?: string | undefined;
+                        readonly subtitle?: string | undefined;
+                        readonly targetDate?: string | undefined;
+                        readonly accent?: string | undefined;
+                        readonly doneCount: number;
+                        readonly totalCount: number;
+                        readonly tasks: readonly RoadmapTask[];
+                      }[] = [];
+
+                      if (groupBy === "status") {
+                        const statusDefs = [
+                          { id: "decisions", title: gt`Needs Decision`, accent: "#f59e0b" },
+                          { id: "running", title: gt`Running & Review`, accent: "#0ea5e9" },
+                          { id: "auto", title: gt`Auto-Queued`, accent: "#6366f1" },
+                          { id: "approved", title: gt`Approved`, accent: "#10b981" },
+                          { id: "ready", title: gt`Ready`, accent: "#64748b" },
+                          { id: "done", title: gt`Done`, accent: "#22c55e" },
+                        ] as const;
+                        const buckets = new Map<string, RoadmapTask[]>();
+                        for (const { task } of visibleEntries) {
+                          const p = phaseOf(task);
+                          const bucket =
+                            openDecisions(task).length > 0 && task.status !== "done"
+                              ? "decisions"
+                              : busy.includes(task) ||
+                                  p === "running" ||
+                                  p === "verifying" ||
+                                  p === "ready to merge" ||
+                                  p === "blocked" ||
+                                  p === "changes requested"
+                                ? "running"
+                                : scheduled(task, now)
+                                  ? "auto"
+                                  : p === "approved"
+                                    ? "approved"
+                                    : task.status === "done"
+                                      ? "done"
+                                      : "ready";
+                          const list = buckets.get(bucket) ?? [];
+                          list.push(task);
+                          buckets.set(bucket, list);
+                        }
+                        for (const def of statusDefs) {
+                          const list = buckets.get(def.id);
+                          if (!list?.length) continue;
+                          groups.push({
+                            key: `${pKey}:status:${def.id}`,
+                            title: def.title,
+                            accent: def.accent,
+                            doneCount: list.filter((t) => t.status === "done" && !busy.includes(t))
+                              .length,
+                            totalCount: list.length,
+                            tasks: sortRoadmapTasks(
+                              list,
+                              sortKey,
+                              sortDir,
+                              paceDeltaMap,
+                              queuePrefs.preferredModel,
+                              milestoneTitleByTaskId,
+                            ),
+                          });
+                        }
+                      } else if (groupBy === "milestone") {
+                        for (const ms of doc.milestones) {
+                          const filtered = ms.tasks.filter((t) =>
+                            matchesTaskFilter(t, doc.projectName, ms.title),
+                          );
+                          if (!filtered.length) continue;
+                          const sorted = sortRoadmapTasks(
+                            filtered,
+                            sortKey,
+                            sortDir,
+                            paceDeltaMap,
+                            queuePrefs.preferredModel,
+                            milestoneTitleByTaskId,
+                          );
+                          groups.push({
+                            key: `${pKey}:${ms.id}`,
+                            title: ms.title,
+                            subtitle: ms.goal,
+                            targetDate: ms.targetDate,
+                            doneCount: ms.tasks.filter(
+                              (t) => t.status === "done" && !busy.includes(t),
+                            ).length,
+                            totalCount: ms.tasks.length,
+                            tasks: sorted,
+                          });
+                        }
+                      } else if (groupBy === "category") {
+                        const byCat = new Map<string, RoadmapTask[]>();
+                        for (const { task, milestone } of visibleEntries) {
+                          const cat = inferTaskCategory(task, milestone.title);
+                          const list = byCat.get(cat) ?? [];
+                          list.push(task);
+                          byCat.set(cat, list);
+                        }
+                        for (const [cat, list] of [...byCat.entries()].toSorted(
+                          (a, b) => b[1].length - a[1].length,
+                        )) {
+                          groups.push({
+                            key: `${pKey}:cat:${cat}`,
+                            title: cat,
+                            categoryId: cat,
+                            accent: categoryAccentColor(cat),
+                            doneCount: list.filter((t) => t.status === "done" && !busy.includes(t))
+                              .length,
+                            totalCount: list.length,
+                            tasks: sortRoadmapTasks(
+                              list,
+                              sortKey,
+                              sortDir,
+                              paceDeltaMap,
+                              queuePrefs.preferredModel,
+                              milestoneTitleByTaskId,
+                            ),
+                          });
+                        }
+                      } else if (groupBy === "model") {
+                        const byModel = new Map<RoadmapModelKey, RoadmapTask[]>();
+                        for (const { task } of visibleEntries) {
+                          const list = byModel.get(task.model) ?? [];
+                          list.push(task);
+                          byModel.set(task.model, list);
+                        }
+                        for (const modelKey of ROADMAP_MODEL_ORDER) {
+                          const list = byModel.get(modelKey);
+                          if (!list?.length) continue;
+                          const d = Math.round(paceDeltaMap[modelKey] ?? 0);
+                          groups.push({
+                            key: `${pKey}:model:${modelKey}`,
+                            title: m(ROADMAP_MODELS[modelKey].label),
+                            subtitle: hasLivePace
+                              ? gt`Pace delta vs custom target: ${d >= 0 ? `+${d}%` : `${d}%`}`
+                              : undefined,
+                            accent: ROADMAP_MODELS[modelKey].color,
+                            doneCount: list.filter((t) => t.status === "done" && !busy.includes(t))
+                              .length,
+                            totalCount: list.length,
+                            tasks: sortRoadmapTasks(
+                              list,
+                              sortKey,
+                              sortDir,
+                              paceDeltaMap,
+                              queuePrefs.preferredModel,
+                              milestoneTitleByTaskId,
+                            ),
+                          });
+                        }
+                      } else if (visibleEntries.length > 0) {
+                        const allVisible = visibleEntries.map((e) => e.task);
+                        groups.push({
+                          key: `${pKey}:flat`,
+                          title: gt`All matching tasks (${{ count: allVisible.length }})`,
+                          doneCount: allVisible.filter(
+                            (t) => t.status === "done" && !busy.includes(t),
+                          ).length,
+                          totalCount: allVisible.length,
+                          tasks: sortRoadmapTasks(
+                            allVisible,
+                            sortKey,
+                            sortDir,
+                            paceDeltaMap,
+                            queuePrefs.preferredModel,
+                            milestoneTitleByTaskId,
+                          ),
+                        });
+                      }
+
+                      return (
+                        <section key={pKey} className="space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h2 className="text-sm font-semibold">{doc.projectName}</h2>
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                              <span>
                                 <T>
-                                  Approved Queue · <Var>{stagedApproved.length}</Var> ready to send
+                                  <Var>{stagedApproved.length}</Var> approved ·{" "}
+                                  <Var>{projectTasks.filter((t) => scheduled(t, now)).length}</Var>{" "}
+                                  auto-queued
                                 </T>
-                              </div>
-                              <div className="truncate text-3xs text-muted-foreground">
-                                {stagedApproved
-                                  .map((t) => `${t.id} (${formatPriority(t.priority)})`)
-                                  .join(" · ")}
-                              </div>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              <Button
-                                size="xs"
-                                variant="default"
-                                disabled={saving}
-                                onClick={() => void decideStarts(project, stagedApproved, true)}
-                              >
-                                <T>
-                                  Send <Var>{stagedApproved.length}</Var> to auto-queue
-                                </T>
-                              </Button>
-                            </div>
-                          </div>
-                        )}
-                        <ReviewInbox
-                          doc={doc}
-                          activity={(t) => activity(project, t)}
-                          onSelect={(t) => {
-                            setSearchQuery(t.id);
-                            setStatusFilter("all");
-                            setModelFilter("all");
-                            setFitsBudgetOnly(false);
-                            setCollapsedMilestones(new Set());
-                          }}
-                        />
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          {candidates.length > 0 && (
-                            <>
+                              </span>
                               <Button
                                 size="xs"
                                 variant="outline"
-                                disabled={!eligible.length || saving}
-                                onClick={() =>
-                                  setSelectedTasks(
-                                    new Set(eligible.map((t) => selectionKey(pKey, t))),
-                                  )
-                                }
+                                disabled={saving}
+                                onClick={() => void handleSmartAutoQueue(project)}
                               >
-                                <T>Select eligible</T>
+                                <ZapIcon className="size-3" />
+                                <T>Smart queue</T>
                               </Button>
-                              {chosen.length > 0 ? (
-                                <>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => syncDecisionsToPm(project, doc)}
+                              >
+                                <BotIcon className="size-3" />
+                                <T>Sync to PM</T>
+                              </Button>
+                            </div>
+                          </div>
+                          {stagedApproved.length > 0 && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-foreground/20 bg-card/60 px-3 py-2 text-xs">
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="font-medium text-foreground">
+                                  <T>
+                                    Approved Queue · <Var>{stagedApproved.length}</Var> ready to
+                                    send
+                                  </T>
+                                </div>
+                                <div className="truncate text-3xs text-muted-foreground">
+                                  {stagedApproved
+                                    .map((t) => `${t.id} (${formatPriority(t.priority)})`)
+                                    .join(" · ")}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                {queuePrefs.paceOnly &&
+                                stagedAbovePace.length < stagedApproved.length ? (
                                   <Button
                                     size="xs"
-                                    variant="ghost"
-                                    onClick={() => setSelectedTasks(new Set())}
+                                    variant="default"
+                                    disabled={saving || stagedAbovePace.length === 0}
+                                    onClick={() =>
+                                      void decideStarts(project, stagedAbovePace, true)
+                                    }
                                   >
-                                    <T>Clear</T>
+                                    <ZapIcon className="size-3" />
+                                    <T>
+                                      Send <Var>{stagedAbovePace.length}</Var> above pace
+                                    </T>
                                   </Button>
-                                  {approving.length > 0 && (
-                                    <Button
-                                      size="xs"
-                                      disabled={saving}
-                                      onClick={() => void decideStarts(project, approving, true)}
-                                    >
-                                      <T>
-                                        Auto-start <Var>{approving.length}</Var> selected
-                                      </T>
-                                    </Button>
-                                  )}
-                                  {revoking.length > 0 && (
-                                    <Button
-                                      variant="outline"
-                                      size="xs"
-                                      disabled={saving}
-                                      onClick={() => void decideStarts(project, revoking, false)}
-                                    >
-                                      <T>
-                                        Cancel <Var>{revoking.length}</Var> starts
-                                      </T>
-                                    </Button>
-                                  )}
-                                  <span className="text-muted-foreground">
-                                    {[...new Set(approving.map((t) => t.model))]
-                                      .map(
-                                        (model) =>
-                                          m(ROADMAP_MODELS[model].shortLabel) +
-                                          " ~" +
-                                          approving
-                                            .filter((t) => t.model === model)
-                                            .reduce((sum, t) => sum + t.estimatedQuotaPercent, 0) +
-                                          "%",
-                                      )
-                                      .join(" · ")}
-                                  </span>
-                                </>
-                              ) : (
-                                <span className="text-muted-foreground">
-                                  <T>
-                                    Auto-start waits up to 24 hours for capacity. After independent
-                                    review it opens a PR to the remote default branch. No
-                                    auto-merge.
-                                  </T>
-                                </span>
-                              )}
-                            </>
-                          )}
-                          <details className="ms-auto text-muted-foreground">
-                            <summary className="cursor-pointer">
-                              <T>Project notes</T>
-                            </summary>
-                            <p>{doc.vision}</p>
-                            <p>{doc.lastAuditNote}</p>
-                          </details>
-                        </div>
-                        <div className="space-y-3">
-                          {doc.milestones.map((milestone) => {
-                            const mKey = `${pKey}:${milestone.id}`;
-                            const isCollapsed = collapsedMilestones.has(mKey);
-                            const mDone = milestone.tasks.filter(
-                              (t) => t.status === "done" && !busy.includes(t),
-                            ).length;
-                            const mTotal = milestone.tasks.length;
-                            const mPct = mTotal > 0 ? Math.round((mDone / mTotal) * 100) : 0;
-                            const visibleTasks = milestone.tasks.filter((t) =>
-                              matchesTaskFilter(t, doc.projectName, milestone.title),
-                            );
-
-                            if (!visibleTasks.length) return null;
-                            return (
-                              <div
-                                key={mKey}
-                                className="overflow-hidden rounded-xl border border-border bg-card/30"
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => toggleMilestoneCollapse(mKey)}
-                                  className="flex w-full flex-col gap-2 px-4 py-3 text-left transition-colors hover:bg-muted/25"
-                                >
-                                  <div className="flex w-full items-center justify-between gap-3">
-                                    <div className="flex min-w-0 items-center gap-2">
-                                      {isCollapsed ? (
-                                        <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
-                                      ) : (
-                                        <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
-                                      )}
-                                      <TargetIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                                      <span className="truncate text-xs font-semibold text-foreground">
-                                        {milestone.title}
-                                      </span>
-                                    </div>
-                                    <div className="flex shrink-0 items-center gap-2 text-3xs text-muted-foreground tabular-nums">
-                                      {milestone.targetDate ? (
-                                        <span>{milestone.targetDate}</span>
-                                      ) : null}
-                                      <span>
-                                        {mDone}/{mTotal}
-                                      </span>
-                                    </div>
-                                  </div>
-                                  {milestone.goal ? (
-                                    <p className="pl-6 text-xs leading-relaxed text-muted-foreground">
-                                      {milestone.goal}
-                                    </p>
-                                  ) : null}
-                                  <div className="pl-6">
-                                    <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
-                                      <div
-                                        className="h-full rounded-full bg-foreground/75"
-                                        style={{ width: `${mPct}%` }}
-                                      />
-                                    </div>
-                                  </div>
-                                </button>
-
-                                {!isCollapsed ? (
-                                  <div className="divide-y divide-border border-t border-border">
-                                    {visibleTasks.length === 0 ? (
-                                      <div className="px-4 py-4 text-xs text-muted-foreground">
-                                        <T>No tasks match the current filter in this milestone.</T>
-                                      </div>
-                                    ) : (
-                                      visibleTasks.map((task) => {
-                                        const checkKey = selectionKey(pKey, task);
-                                        const isChecked = selectedTasks.has(checkKey);
-                                        const admission = evaluateTaskAdmission({
-                                          taskProfile: task.resourceProfile,
-                                          runningUsage,
-                                          activeMode: activePcMode,
-                                        });
-                                        return (
-                                          <div
-                                            key={task.id}
-                                            className={cn(
-                                              "flex flex-col gap-2.5 px-4 py-3 transition-colors hover:bg-muted/20",
-                                              isChecked && "bg-muted/50",
-                                              scheduled(task, now) && "border-s-2 border-primary",
-                                              task.status === "done" &&
-                                                !busy.includes(task) &&
-                                                "opacity-60",
-                                            )}
-                                          >
-                                            <div className="flex min-w-0 flex-col gap-2.5">
-                                              <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                                                {task.status === "todo" && !busy.includes(task) ? (
-                                                  <input
-                                                    type="checkbox"
-                                                    aria-label={gt`Select ${{ title: task.title }}`}
-                                                    checked={isChecked}
-                                                    disabled={
-                                                      saving ||
-                                                      (!scheduled(task, now) &&
-                                                        !!autoStartIssue(task))
-                                                    }
-                                                    className="mt-1"
-                                                    onChange={() =>
-                                                      setSelectedTasks((prev) => {
-                                                        const n = new Set(prev);
-                                                        if (n.has(checkKey)) n.delete(checkKey);
-                                                        else n.add(checkKey);
-                                                        return n;
-                                                      })
-                                                    }
-                                                  />
-                                                ) : (
-                                                  <StatusGlyph
-                                                    status={
-                                                      busy.includes(task)
-                                                        ? "in-progress"
-                                                        : task.status
-                                                    }
-                                                  />
-                                                )}
-                                                <div className="min-w-0 flex-1 space-y-1">
-                                                  <div className="flex flex-wrap items-center gap-2">
-                                                    <span className="font-mono text-3xs font-medium text-muted-foreground">
-                                                      {task.id}
-                                                    </span>
-                                                    <span className="text-xs font-medium text-foreground">
-                                                      {task.title}
-                                                    </span>
-                                                  </div>
-                                                  <WorkflowPanel
-                                                    all={jobs(project)}
-                                                    quota={Object.fromEntries(
-                                                      Object.entries(ROADMAP_MODELS).map(
-                                                        ([key, spec]) => [
-                                                          key,
-                                                          rankedPace.find(
-                                                            (r) => r.driver === spec.driverKind,
-                                                          )?.safeTodayPercent ?? 0,
-                                                        ],
-                                                      ),
-                                                    )}
-                                                    task={task}
-                                                    activity={activity(project, task)}
-                                                    hold={holdReason(task, jobs(project), busy)}
-                                                    change={(fn) => changeTask(project, task, fn)}
-                                                  />
-                                                  {task.prompt || task.summary ? (
-                                                    <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
-                                                      {task.prompt || task.summary}
-                                                    </p>
-                                                  ) : null}
-                                                  {(task.acceptance.length > 0 ||
-                                                    task.ownedPaths.length > 0) && (
-                                                    <details className="text-xs">
-                                                      <summary className="cursor-pointer text-muted-foreground">
-                                                        <T>Acceptance criteria & files</T>
-                                                      </summary>
-                                                      {task.acceptance.length > 0 ? (
-                                                        <ul className="space-y-0.5 pt-1 text-3xs text-muted-foreground">
-                                                          {task.acceptance.map((criterion) => (
-                                                            <li
-                                                              key={criterion}
-                                                              className="flex items-start gap-1.5"
-                                                            >
-                                                              <span className="mt-1 size-1 shrink-0 rounded-full bg-muted-foreground/60" />
-                                                              <span>{criterion}</span>
-                                                            </li>
-                                                          ))}
-                                                        </ul>
-                                                      ) : null}
-                                                      {task.ownedPaths.length > 0 ? (
-                                                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                                                          {task.ownedPaths.map((owned) => (
-                                                            <span
-                                                              key={owned}
-                                                              className="inline-flex items-center gap-1 rounded bg-muted/50 px-1.5 py-0.5 font-mono text-4xs text-muted-foreground"
-                                                            >
-                                                              <FolderIcon className="size-2.5" />
-                                                              {owned}
-                                                            </span>
-                                                          ))}
-                                                        </div>
-                                                      ) : null}
-                                                    </details>
-                                                  )}
-                                                </div>
-                                              </div>
-                                              <TaskActions
-                                                task={task}
-                                                now={now}
-                                                pending={saving || launchingId !== null}
-                                                live={busy.includes(task)}
-                                                hold={
-                                                  holdReason(task, jobs(project), busy) ??
-                                                  admission.reason
-                                                }
-                                                update={(patch) =>
-                                                  changeSettings(project, task, patch)
-                                                }
-                                                triage={(decision) =>
-                                                  void triageTask(project, task, decision)
-                                                }
-                                                decide={(approve) =>
-                                                  void decideStarts(project, [task], approve)
-                                                }
-                                                kickOff={() =>
-                                                  void handleKickOff(project, milestone, task)
-                                                }
-                                                ask={() => handleAskPmAboutTask(project, task)}
-                                                remove={() =>
-                                                  void handleDeleteTask(
-                                                    project,
-                                                    milestone.id,
-                                                    task.id,
-                                                  )
-                                                }
-                                              />
-                                            </div>
-                                          </div>
-                                        );
-                                      })
-                                    )}
-                                  </div>
                                 ) : null}
+                                <Button
+                                  size="xs"
+                                  variant={
+                                    queuePrefs.paceOnly &&
+                                    stagedAbovePace.length < stagedApproved.length
+                                      ? "outline"
+                                      : "default"
+                                  }
+                                  disabled={saving}
+                                  onClick={() => void decideStarts(project, stagedApproved, true)}
+                                >
+                                  <T>
+                                    Send <Var>{stagedApproved.length}</Var> to auto-queue
+                                  </T>
+                                </Button>
                               </div>
-                            );
-                          })}
-                        </div>
-                      </section>
-                    );
-                  })}
-                </div>
+                            </div>
+                          )}
+                          {inboxEntries.some((e) => e.project.id === project.id) ? (
+                            <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/30 px-3 py-1.5 text-xs">
+                              <span className="flex items-center gap-1.5 text-muted-foreground">
+                                <InboxIcon className="size-3.5 text-amber-500" />
+                                <T>
+                                  <Var>
+                                    {inboxEntries.filter((e) => e.project.id === project.id).length}
+                                  </Var>{" "}
+                                  item(s) waiting in Review Inbox
+                                </T>
+                              </span>
+                              <Button size="xs" variant="ghost" onClick={() => setView("inbox")}>
+                                <T>Open Inbox →</T>
+                              </Button>
+                            </div>
+                          ) : null}
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            {candidates.length > 0 && (
+                              <>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={!eligible.length || saving}
+                                  onClick={() =>
+                                    setSelectedTasks(
+                                      new Set(eligible.map((t) => selectionKey(pKey, t))),
+                                    )
+                                  }
+                                >
+                                  {queuePrefs.paceOnly ? (
+                                    <T>
+                                      Select above-pace (<Var>{eligible.length}</Var>)
+                                    </T>
+                                  ) : (
+                                    <T>
+                                      Select eligible (<Var>{eligible.length}</Var>)
+                                    </T>
+                                  )}
+                                </Button>
+                                {chosen.length > 0 ? (
+                                  <>
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      onClick={() => setSelectedTasks(new Set())}
+                                    >
+                                      <T>Clear</T>
+                                    </Button>
+                                    {approving.length > 0 && (
+                                      <Button
+                                        size="xs"
+                                        disabled={saving}
+                                        onClick={() => void decideStarts(project, approving, true)}
+                                      >
+                                        <T>
+                                          Auto-start <Var>{approving.length}</Var> selected
+                                        </T>
+                                      </Button>
+                                    )}
+                                    {revoking.length > 0 && (
+                                      <Button
+                                        variant="outline"
+                                        size="xs"
+                                        disabled={saving}
+                                        onClick={() => void decideStarts(project, revoking, false)}
+                                      >
+                                        <T>
+                                          Cancel <Var>{revoking.length}</Var> starts
+                                        </T>
+                                      </Button>
+                                    )}
+                                    <span className="text-muted-foreground">
+                                      {[...new Set(approving.map((t) => t.model))]
+                                        .map(
+                                          (model) =>
+                                            m(ROADMAP_MODELS[model].shortLabel) +
+                                            " ~" +
+                                            approving
+                                              .filter((t) => t.model === model)
+                                              .reduce(
+                                                (sum, t) => sum + t.estimatedQuotaPercent,
+                                                0,
+                                              ) +
+                                            "%",
+                                        )
+                                        .join(" · ")}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="text-3xs text-muted-foreground">
+                                    <T>
+                                      Click any task row to expand details, prompt &amp; decisions.
+                                    </T>
+                                  </span>
+                                )}
+                              </>
+                            )}
+                            <details className="ms-auto text-muted-foreground">
+                              <summary className="cursor-pointer">
+                                <T>Project notes</T>
+                              </summary>
+                              <p>{doc.vision}</p>
+                              <p>{doc.lastAuditNote}</p>
+                            </details>
+                          </div>
+                          {taskLayout === "board" && groupBy !== "flat" ? (
+                            /* Concept B: Side-by-side Category / Status / Milestone / Model Columns */
+                            <div className="grid items-start gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+                              {groups.map((group) => {
+                                const isCollapsed = collapsedMilestones.has(group.key);
+                                const hasExpandedTile = group.tasks.some((t) =>
+                                  expandedTaskIds.has(`${pKey}:${t.id}`),
+                                );
+                                const mPct =
+                                  group.totalCount > 0
+                                    ? Math.round((group.doneCount / group.totalCount) * 100)
+                                    : 0;
+                                const queueableInLane = group.tasks.filter(
+                                  (t) =>
+                                    t.status === "todo" &&
+                                    !busy.includes(t) &&
+                                    !scheduled(t, now) &&
+                                    !autoStartIssue(t) &&
+                                    (!queuePrefs.paceOnly ||
+                                      isModelAbovePaceTarget(t.model, paceDeltaMap, hasLivePace)),
+                                );
+                                return (
+                                  <div
+                                    key={group.key}
+                                    className={cn(
+                                      "flex flex-col overflow-hidden rounded-xl border border-border bg-card/30 transition-all",
+                                      hasExpandedTile && "md:col-span-2",
+                                    )}
+                                    style={
+                                      group.accent
+                                        ? { borderTopWidth: "3px", borderTopColor: group.accent }
+                                        : undefined
+                                    }
+                                  >
+                                    <div className="space-y-1.5 px-3 py-2">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleMilestoneCollapse(group.key)}
+                                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                                        >
+                                          {isCollapsed ? (
+                                            <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                          ) : (
+                                            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                          )}
+                                          <span className="truncate text-xs font-semibold capitalize text-foreground">
+                                            {group.title}
+                                          </span>
+                                          <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-4xs text-muted-foreground tabular-nums">
+                                            {group.doneCount}/{group.totalCount}
+                                          </span>
+                                        </button>
+                                        <div className="flex shrink-0 items-center gap-1">
+                                          {queueableInLane.length > 0 ? (
+                                            <Button
+                                              size="xs"
+                                              variant="ghost"
+                                              disabled={saving}
+                                              onClick={() =>
+                                                void decideStarts(project, queueableInLane, true)
+                                              }
+                                              title={gt`Auto-queue ${{ count: queueableInLane.length }} ready tasks in this lane`}
+                                              className="h-6 px-1.5"
+                                            >
+                                              <ZapIcon className="size-3" />
+                                              <span className="tabular-nums">
+                                                {queueableInLane.length}
+                                              </span>
+                                            </Button>
+                                          ) : null}
+                                          {group.categoryId ? (
+                                            <Button
+                                              size="icon-xs"
+                                              variant="ghost"
+                                              onClick={() => {
+                                                setSelectedProjectKey(pKey);
+                                                setShowPmPane(true);
+                                                setPendingPmPrompt(
+                                                  `Review the "${group.categoryId}" category in ${doc.projectName}'s ROADMAP.json: split any large items into smaller tasks and flag open creative choices in decisions[].`,
+                                                );
+                                              }}
+                                              title={gt`Ask PM to split or organize this category`}
+                                              aria-label={gt`Split ${{ category: group.categoryId }}`}
+                                            >
+                                              <BotIcon className="size-3" />
+                                            </Button>
+                                          ) : null}
+                                        </div>
+                                      </div>
+
+                                      <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                                        <div
+                                          className="h-full rounded-full"
+                                          style={{
+                                            width: `${mPct}%`,
+                                            backgroundColor: group.accent ?? "var(--foreground)",
+                                          }}
+                                        />
+                                      </div>
+                                    </div>
+
+                                    {!isCollapsed ? (
+                                      <div
+                                        className={cn(
+                                          "grid gap-2 border-t border-border/70 p-2",
+                                          hasExpandedTile
+                                            ? "grid-cols-1 sm:grid-cols-2"
+                                            : "grid-cols-1",
+                                        )}
+                                      >
+                                        {group.tasks.map((task) => {
+                                          const ms =
+                                            milestoneByTaskId.get(task.id) ?? doc.milestones[0]!;
+                                          return renderTile(task, ms, groupBy !== "category");
+                                        })}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            /* Dense Multi-Column Tile Grid with Inline Row-Span Expansion */
+                            <div className="space-y-3">
+                              {groups.map((group) => {
+                                const isCollapsed = collapsedMilestones.has(group.key);
+                                const mPct =
+                                  group.totalCount > 0
+                                    ? Math.round((group.doneCount / group.totalCount) * 100)
+                                    : 0;
+                                return (
+                                  <div
+                                    key={group.key}
+                                    className="overflow-hidden rounded-xl border border-border bg-card/30"
+                                    style={
+                                      group.accent
+                                        ? { borderLeftWidth: "3px", borderLeftColor: group.accent }
+                                        : undefined
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleMilestoneCollapse(group.key)}
+                                      className="flex w-full flex-col gap-1.5 px-3.5 py-2 text-left transition-colors hover:bg-muted/25"
+                                    >
+                                      <div className="flex w-full items-center justify-between gap-3">
+                                        <div className="flex min-w-0 items-center gap-2">
+                                          {isCollapsed ? (
+                                            <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                          ) : (
+                                            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                          )}
+                                          <TargetIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                          <span className="truncate text-xs font-semibold capitalize text-foreground">
+                                            {group.title}
+                                          </span>
+                                        </div>
+                                        <div className="flex shrink-0 items-center gap-2 text-3xs text-muted-foreground tabular-nums">
+                                          {group.targetDate ? (
+                                            <span>{group.targetDate}</span>
+                                          ) : null}
+                                          <span>
+                                            {group.doneCount}/{group.totalCount}
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <div className="pl-5">
+                                        <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                                          <div
+                                            className="h-full rounded-full"
+                                            style={{
+                                              width: `${mPct}%`,
+                                              backgroundColor: group.accent ?? "var(--foreground)",
+                                            }}
+                                          />
+                                        </div>
+                                      </div>
+                                    </button>
+
+                                    {!isCollapsed ? (
+                                      <div className="grid gap-2 border-t border-border/70 p-2.5 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
+                                        {group.tasks.map((task) => {
+                                          const ms =
+                                            milestoneByTaskId.get(task.id) ?? doc.milestones[0]!;
+                                          return renderTile(task, ms, groupBy !== "category");
+                                        })}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </section>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </WorkspacePageContainer>
           </ScrollArea>
@@ -2388,6 +3540,6 @@ export function RoadmapPage() {
           ) : null}
         </div>
       </div>
-    </AppRouteModal>
+    </SidebarInset>
   );
 }

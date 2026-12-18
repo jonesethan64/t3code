@@ -2,7 +2,7 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   ChartNoAxesColumnIcon,
-  LayoutDashboardIcon,
+  HomeIcon,
   SettingsIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
@@ -213,17 +213,24 @@ function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
 function SidebarUtilityItem({
   icon,
   label,
+  active,
   onClick,
 }: {
   icon: ReactNode;
   label: string;
+  active?: boolean;
   onClick: () => void;
 }) {
   return (
     <SidebarMenuItem className="shrink-0">
       <SharedTooltipTrigger
         render={
-          <SidebarMenuButton aria-label={label} onClick={onClick} size="icon">
+          <SidebarMenuButton
+            aria-label={label}
+            isActive={active === true}
+            onClick={onClick}
+            size="icon"
+          >
             {icon}
           </SidebarMenuButton>
         }
@@ -240,6 +247,12 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   const { isMobile, setOpenMobile } = useSidebarMobile();
   const isOnUtilityPage = useLocation({
     select: (location) => isSidebarUtilityPage(location.pathname),
+  });
+  const isOnHome = useLocation({
+    select: (location) =>
+      location.pathname === "/" ||
+      location.pathname === "/roadmap" ||
+      location.pathname === "/roadmap/",
   });
   const hasMcpFailures = useAtomValue(hasMcpFailuresAtom);
   const pullRequestsSupported = usePullRequestsSupported();
@@ -273,11 +286,9 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
     void navigate({ to: "/usage" });
   };
 
-  const handleRoadmapClick = () => {
-    if (isMobile) {
-      setOpenMobile(false);
-    }
-    void navigate({ to: "/roadmap" });
+  const handleHomeClick = () => {
+    closeMobileSidebar();
+    void navigate({ to: "/" });
   };
 
   const handleBackClick = () => {
@@ -298,6 +309,12 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
         </SidebarMenuItem>
       ) : (
         <>
+          <SidebarUtilityItem
+            icon={<HomeIcon />}
+            label={gt`Home`}
+            active={isOnHome}
+            onClick={handleHomeClick}
+          />
           <SidebarUtilityItem
             icon={
               <>
@@ -334,11 +351,6 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
               onClick={handleUsageClick}
             />
           ) : null}
-          <SidebarUtilityItem
-            icon={<LayoutDashboardIcon />}
-            label={gt`Roadmap`}
-            onClick={handleRoadmapClick}
-          />
         </>
       )}
       <SidebarThreadUndoNotice />

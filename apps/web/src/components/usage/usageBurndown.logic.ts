@@ -450,20 +450,34 @@ function colorForSeries(
   return baseColor;
 }
 
+function cleanBurndownName(raw: string): string {
+  return raw
+    .replace(/\bClaude\s+Code\b/gi, "Claude")
+    .replace(/\bGemini\s+Models\b/gi, "Gemini")
+    .trim();
+}
+
 function labelsForSeries(
   pool: LimitPool,
   window: LimitPoolWindow,
   multiWeekly: boolean,
 ): { readonly label: string; readonly shortLabel: string } {
   const usageProvider = usageProviderForDriver(pool.driver);
-  const base = usageProvider ? PROVIDER_PRESENTATION[usageProvider].label : String(pool.driver);
+  const rawBase = usageProvider ? PROVIDER_PRESENTATION[usageProvider].label : String(pool.driver);
+  const base = cleanBurndownName(rawBase);
   if (!multiWeekly) return { label: base, shortLabel: base };
 
-  const compactWindow = window.label
-    .replace(/\s*·\s*Weekly$/i, "")
-    .replace(/^Weekly\s*·\s*/i, "")
-    .trim();
-  const label = compactWindow ? `${base} · ${compactWindow}` : `${base} · ${window.label}`;
+  const compactWindow = cleanBurndownName(
+    window.label
+      .replace(/\s*·\s*Weekly$/i, "")
+      .replace(/^Weekly\s*·\s*/i, "")
+      .trim(),
+  );
+  const label = compactWindow
+    ? compactWindow.toLowerCase() === base.toLowerCase()
+      ? base
+      : `${base} · ${compactWindow}`
+    : `${base} · ${cleanBurndownName(window.label)}`;
   const shortLabel =
     compactWindow && compactWindow.toLowerCase() !== "weekly" ? compactWindow : base;
   return { label, shortLabel };
