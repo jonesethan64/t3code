@@ -1,3 +1,4 @@
+import { usePmThreads, useShowPmChats, visibleChats } from "./roadmap/pmVisibility";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { useSearchQueryHistoryStore } from "../searchQueryHistoryStore";
@@ -1233,7 +1234,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
   const showThreadList = !isSearchingThreads && !showRecentSearches;
-  const allThreads = useQuietThreadShells(isSearchingThreads);
+  const [pmRefs] = usePmThreads();
+  const [showPm] = useShowPmChats();
+  const allThreads = visibleChats(useQuietThreadShells(isSearchingThreads), pmRefs, showPm);
   const threads =
     excludedEnvironmentIds.size === 0
       ? allThreads

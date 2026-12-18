@@ -1,3 +1,7 @@
+import * as GitManager from "./git/GitManager.ts";
+import { resolveTarget } from "./pullRequest/pullRequestTarget.ts";
+import { approvalPath } from "./roadmapApprovals.ts";
+import { tick as roadmapTick } from "./roadmapRunner.ts";
 import {
   CommandId,
   DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL,
@@ -633,6 +637,74 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
     const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
+    const roadmapGit = yield* Effect.serviceOption(GitManager.GitManager);
+    const roadmapPolicy = process.env.T3_ROADMAP_CONFIG;
+    {
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launcher = yield* ThreadLaunch.ThreadLaunchService;
+      yield* Effect.gen(function* () {
+        if (yield* backgroundPolicy.shouldRunHostWork) {
+          const projects = yield* projectStore.listShells();
+          yield* Effect.tryPromise({
+            try: () =>
+              roadmapTick(
+                roadmapPolicy,
+                projects.filter((p) => !p.archivedAt),
+                (id) => Effect.runPromise(threads.getThreadShell(id)),
+                (input) => Effect.runPromise(launcher.launch(input)),
+                approvalPath(serverConfig.stateDir),
+                undefined,
+                roadmapGit._tag === "None"
+                  ? undefined
+                  : (req) =>
+                      Effect.runPromise(
+                        Effect.gen(function* () {
+                          const created = yield* roadmapGit.value.createPullRequest({
+                            cwd: req.cwd,
+                            headBranch: req.branch,
+                            projectId: req.projectId,
+                            title: req.title,
+                            body: req.body,
+                            baseBranch: req.baseBranch,
+                            pushHooks: { approvedDigest: null },
+                          });
+                          if (!created.url)
+                            return yield* Effect.fail(
+                              Error("Check the published branch. No PR URL returned."),
+                            );
+                          const target = yield* resolveTarget({ url: created.url }, undefined);
+                          yield* orchestrator
+                            .dispatch({
+                              type: "thread.pull-request.link",
+                              commandId: CommandId.make(
+                                "roadmap-pr:" + req.threadId + ":" + req.head,
+                              ),
+                              threadId: req.threadId,
+                              host: target.host,
+                              repository: target.repository,
+                              number: target.number,
+                              url: target.url,
+                              source: "created",
+                            })
+                            .pipe(
+                              Effect.catchCause((cause) =>
+                                Effect.logWarning("Roadmap PR link failed", { cause }),
+                              ),
+                            );
+                          return target.url;
+                        }),
+                      ),
+              ),
+            catch: (error) => String(error),
+          });
+        }
+      }).pipe(
+        Effect.catch((cause) => Effect.logWarning("Roadmap scheduler", { cause })),
+        Effect.andThen(Effect.sleep("20 seconds")),
+        Effect.forever,
+        forkParked,
+      );
+    }
     const autoPullRoots: AutoPullPacing["roots"] = new Map();
     const autoPullEnabledProjects = Effect.gen(function* () {
       const projects = yield* projectStore.listShells();
