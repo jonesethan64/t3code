@@ -1,4 +1,5 @@
 import {
+  NO_VERIFIER,
   compareQueueItems,
   openDecisions,
   phaseOf,
@@ -8,6 +9,7 @@ import {
   startIssue,
   transition,
   type DesignDecision,
+  type StartIssueOptions,
   type Workflow,
 } from "@t3tools/shared/roadmap";
 /* oxlint-disable t3code/no-untranslated-copy -- model names and agent prompt text are protocol/prompt strings written to ROADMAP.json or sent to AI agents */
@@ -35,6 +37,7 @@ export const PORTFOLIO_PM_SCOPE = "portfolio";
 
 export type RoadmapTaskStatus = "todo" | "in-progress" | "done";
 export type RoadmapModelKey = "astra" | "gemini" | "claude-fable" | "claude-opus" | "claude-sonnet";
+export type RoadmapVerifierKey = RoadmapModelKey | typeof NO_VERIFIER;
 export type RoadmapEffortLevel = "low" | "medium" | "high" | "xhigh";
 
 export const ROADMAP_EFFORT_ORDER: readonly RoadmapEffortLevel[] = [
@@ -149,7 +152,7 @@ export interface RoadmapTask extends Workflow {
   readonly model: RoadmapModelKey;
   readonly effort: RoadmapEffortLevel;
   readonly resourceProfile: ResourceProfile;
-  readonly verifier: RoadmapModelKey;
+  readonly verifier: RoadmapVerifierKey;
   readonly estimatedQuotaPercent: number;
   readonly status: RoadmapTaskStatus;
   readonly linkedThreadId?: string | null | undefined;
@@ -243,6 +246,81 @@ export function isRoadmapModelKey(value: unknown): value is RoadmapModelKey {
     value === "claude-opus" ||
     value === "claude-sonnet"
   );
+}
+
+export function isRoadmapVerifierKey(value: unknown): value is RoadmapVerifierKey {
+  return value === NO_VERIFIER || isRoadmapModelKey(value);
+}
+
+export interface ProviderSnapshotLike {
+  readonly serverConfig?:
+    | {
+        readonly providers: readonly {
+          readonly instanceId: string;
+          readonly driver?: string | undefined;
+          readonly enabled: boolean;
+          readonly installed?: boolean | undefined;
+        }[];
+      }
+    | null
+    | undefined;
+}
+
+export interface AvailableModelsInfo {
+  readonly models: readonly RoadmapModelKey[];
+  readonly hasMultipleProviders: boolean;
+  readonly defaultModel: RoadmapModelKey;
+  readonly defaultVerifierFor: (model: RoadmapModelKey) => RoadmapVerifierKey;
+}
+
+export function pickDefaultVerifier(
+  model: RoadmapModelKey,
+  availableModels: readonly RoadmapModelKey[],
+): RoadmapVerifierKey {
+  const pool = availableModels.length > 0 ? availableModels : ROADMAP_MODEL_ORDER;
+  const workerInstance = ROADMAP_MODELS[model].instanceId;
+  // Prefer a different-provider verifier when multiple subscriptions are connected.
+  const crossProvider = pool.find((k) => ROADMAP_MODELS[k].instanceId !== workerInstance);
+  if (crossProvider) return crossProvider;
+  // Single-provider fallback: prefer a distinct sibling model if available, else same model.
+  const sibling = pool.find((k) => k !== model);
+  return sibling ?? model;
+}
+
+export function resolveAvailableModels(
+  presentations: ReadonlyMap<unknown, ProviderSnapshotLike>,
+): AvailableModelsInfo {
+  const activeInstances = new Set<string>();
+  const activeDrivers = new Set<string>();
+  let sawAnyProviderConfig = false;
+  for (const presentation of presentations.values()) {
+    const providers = presentation.serverConfig?.providers;
+    if (!providers) continue;
+    sawAnyProviderConfig = true;
+    for (const provider of providers) {
+      if (!provider.enabled || provider.installed === false) continue;
+      activeInstances.add(provider.instanceId);
+      if (provider.driver) activeDrivers.add(provider.driver);
+    }
+  }
+
+  const matched = sawAnyProviderConfig
+    ? ROADMAP_MODEL_ORDER.filter((key) => {
+        const spec = ROADMAP_MODELS[key];
+        return activeInstances.has(spec.instanceId) || activeDrivers.has(spec.driverKind);
+      })
+    : [];
+
+  // Fallback to the full list while providers are still loading or when none match.
+  const models = matched.length > 0 ? matched : ROADMAP_MODEL_ORDER;
+  const distinctInstances = new Set(models.map((k) => ROADMAP_MODELS[k].instanceId));
+  const defaultModel = models[0] ?? "astra";
+  return {
+    models,
+    hasMultipleProviders: distinctInstances.size > 1,
+    defaultModel,
+    defaultVerifierFor: (model) => pickDefaultVerifier(model, models),
+  };
 }
 
 function isRoadmapTaskStatus(value: unknown): value is RoadmapTaskStatus {
@@ -371,7 +449,7 @@ export function parseRoadmapDocument(
                     summary: typeof t.summary === "string" ? t.summary : "",
                     ownedPaths: stringList(t.ownedPaths),
                   }),
-              verifier: isRoadmapModelKey(t.verifier) ? t.verifier : "gemini",
+              verifier: isRoadmapVerifierKey(t.verifier) ? t.verifier : "gemini",
               estimatedQuotaPercent: quota,
               status: isRoadmapTaskStatus(t.status) ? t.status : "todo",
               ...(typeof t.linkedThreadId === "string" ? { linkedThreadId: t.linkedThreadId } : {}),
@@ -469,22 +547,27 @@ export function buildTaskKickoffPrompt(
   milestoneTitle?: string,
   workspaceRoot?: string,
 ): string {
-  const verifier = ROADMAP_MODELS[task.verifier];
+  const verifierSpec = task.verifier === NO_VERIFIER ? null : ROADMAP_MODELS[task.verifier];
+  const workerSpec = ROADMAP_MODELS[task.model];
+  const isCrossProvider =
+    verifierSpec !== null && verifierSpec.instanceId !== workerSpec.instanceId;
   const roadmapPath = workspaceRoot
     ? `${workspaceRoot.replace(/[\\/]+$/, "")}${workspaceRoot.includes("\\") ? "\\" : "/"}${ROADMAP_FILE_PATH}`
     : ROADMAP_FILE_PATH;
   const resolved = resolvedDecisions(task);
+  const reviewStep =
+    verifierSpec === null
+      ? "4. Before finishing, perform a thorough self-review of your diff, tests, and acceptance criteria."
+      : isCrossProvider
+        ? `4. Before finishing, run a read-only cross-provider verification pass via delegate_task using ${verifierSpec.plainLabel} (${verifierSpec.instanceId} / ${verifierSpec.model}).`
+        : `4. Before finishing, run a fresh read-only verification pass via delegate_task using ${verifierSpec.plainLabel} (${verifierSpec.instanceId} / ${verifierSpec.model}).`;
   const lines = [
     `Task ${task.id}: ${task.title}`,
     ...(milestoneTitle ? [`Milestone: ${milestoneTitle}`] : []),
     "",
     task.prompt || `Summary: ${task.summary || task.title}`,
     ...(resolved.length > 0
-      ? [
-          "",
-          "Creative Direction (Owner Decisions):",
-          ...resolved.map((d) => `- ${d.question} -> ${d.answer}`),
-        ]
+      ? ["", "Owner Decisions:", ...resolved.map((d) => `- ${d.question} -> ${d.answer}`)]
       : []),
     ...(task.acceptance.length > 0
       ? ["", "Acceptance criteria:", ...task.acceptance.map((item) => `- ${item}`)]
@@ -492,14 +575,14 @@ export function buildTaskKickoffPrompt(
     ...(task.ownedPaths.length > 0 ? ["", `Owned paths: ${task.ownedPaths.join(", ")}`] : []),
     "",
     "Operating loop:",
-    "1. Before editing, resolve origin’s default branch with git ls-remote --symref origin HEAD. Fetch it and start from that remote tip on a clean dedicated worktree branch. Stop if this would overwrite work. Read docs/T3_OPERATING_LOOP.md and this repo's canonical plan/invariants before editing.",
-    "2. Keep any new or refactored runtime files <= 800 LOC.",
-    "3. Run the repo's saved T3 Project Scripts (build, suites, and visual smoke where applicable) and inspect fresh screenshots for visual changes.",
-    `4. Before finishing, run a read-only cross-provider verification pass via delegate_task using ${verifier.plainLabel} (${verifier.instanceId} / ${verifier.model}).`,
+    "1. Before editing, resolve origin's default branch with git ls-remote --symref origin HEAD. Fetch it and start from that remote tip on a clean dedicated worktree branch. Stop if this would overwrite work. If the repository has a conventions or operating guide (such as AGENTS.md, CONTRIBUTING.md, or docs/T3_OPERATING_LOOP.md), read it before editing.",
+    "2. Keep changes scoped, clean, and consistent with the repository's existing conventions.",
+    "3. Run the relevant repository checks (build, tests, lint, and saved T3 Project Scripts where configured) and inspect fresh screenshots for visual changes.",
+    reviewStep,
     "5. Leave " +
       roadmapPath +
       " unchanged. Commit and write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the path from git rev-parse --git-path t3-report.json. Use full HEAD and exact criteria. Attach test and visual evidence.",
-    "6. After passing tests and independent review of the final commit, check the diff contains only this task. Use pull_request_create targeting origin’s default branch and report the PR URL. Do not merge.",
+    "6. After passing checks and review of the final commit, verify the diff contains only this task. Use pull_request_create targeting origin's default branch and report the PR URL (or leave the branch ready if no remote is configured). Do not merge.",
   ];
   return lines.join("\n");
 }
@@ -613,10 +696,10 @@ export function buildPmRolePrompt(input: {
     "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-fable','claude-opus','claude-sonnet'], effort in ['low','medium','high','xhigh'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, priority offset from 0, phase in ['backlog','ready','approved','queued','running','done','deferred','rejected'], status in ['todo','in-progress','done']). Respect user triage decisions: NEVER re-propose tasks in phase 'rejected', leave 'deferred' tasks untouched unless asked, and never add startApproval yourself.",
     "2. Keep PM memory externalized and lean: store standing decisions, rejected ideas, and current focus in ROADMAP.json's pmMemory[] array (max 12 concise bullets, overwrite rather than append) and record lastAuditedSha so fresh PM threads inherit full consistency without chat bloat.",
     "3. Keep audits incremental and read-lean: read ROADMAP.json first, run git log --stat <lastAuditedSha>..HEAD (or last 10 commits if unset) instead of scanning the entire repo, never paste full ROADMAP.json in replies (give a 3-5 line summary), and delegate heavy multi-file deep dives to a read-only subagent.",
-    "4. Suggest an appropriate effort level ('low', 'medium', 'high', or 'xhigh') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = Unity build/smoke, 'heavy' = UE 5.8 cook/Lumen GPU/Blender/soak) for every task.",
+    "4. Suggest an appropriate effort level ('low', 'medium', 'high', or 'xhigh') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = compile/test/smoke, 'heavy' = full release build/GPU/soak/packaging) for every task.",
     "5. Respect the PC Resource Budget & Schedule below: NEVER launch heavy or medium tasks during 'light-only' windows or when CPU/GPU/RAM budget would overflow, and NEVER launch any tasks during 'exclusive' windows.",
-    "6. Route tasks by Burndown pacing bias: Astra 6.3 (front-load heavy systems/cars/physics), Gemini 4 Neon (balanced wave/content/QA), Claude Fable 5.2 (heavyweight creative/feel/design/architecture & rapid Claude surplus burn-down), Claude Opus/Sonnet 5.5 (even-spread UI/shaders/feel).",
-    "7. Queue proposed tasks via phase queued and status todo. Include dependsOn, conflicts, locks, category, source ('playtest' | 'discussion' | 'pm') and priority. Whenever a task involves a genuine creative, feel, rule, or visual design choice, attach a decisions[] array of { id, question, context?, options?: string[], recommendation? } so the owner keeps full creative control before workers start. Preserve existing approvals, linkedThreadId, evidence, phases and history. Never create startApproval, initiate t3_thread_launch or mark work done based on a completed turn. The dashboard controls approval and dispatch.",
+    "6. Route tasks using the available Burndown pacing snapshot: prefer models with positive surplus vs. target. Set verifier to a different-provider model when multiple providers are configured, or a same-provider model / 'none' when running on a single subscription.",
+    "7. Queue proposed tasks via phase queued and status todo. Include dependsOn, conflicts, locks, category, source ('playtest' | 'discussion' | 'pm' | 'manual') and priority. Include ownedPaths when you want tasks to run safely in parallel (tasks without ownedPaths run sequentially). Whenever a task involves a genuine product, UX, architecture, or visual design choice, attach a decisions[] array of { id, question, context?, options?: string[], recommendation? } so the owner keeps control before workers start. Preserve existing approvals, linkedThreadId, evidence, phases and history. Never create startApproval, initiate t3_thread_launch or mark work done based on a completed turn. The dashboard controls approval and dispatch.",
     "",
     "Managed ROADMAP.json files:",
     ...repoLines,
@@ -654,7 +737,7 @@ export function quickActionInstruction(
           Math.max(5, Math.min(50, Math.floor(count))) +
           " NEW tasks per project, across active milestones.",
         "Read the project vision, PM memory, plans, recent commits, relevant source and tests. Check active threads. Compare to every existing task, including completed work. Do not duplicate, rename, replace or subdivide ongoing assignments.",
-        "Prioritise specific playable improvements, design gaps, performance regressions and missing tests. Give each task one independently testable outcome, exact ownedPaths, 2-4 measurable acceptance criteria, an estimate, priority, category, resourceProfile, model, effort and a different-provider verifier. Prefer independent tasks with non-overlapping ownership. Set dependsOn, conflicts and locks where needed. Check all IDs exist and dependencies are acyclic.",
+        "Prioritise specific user-facing improvements, design gaps, performance regressions and missing tests. Give each task one independently testable outcome, 2-4 measurable acceptance criteria, an estimate, priority, category, resourceProfile, model, effort and verifier (prefer a different provider if multiple are connected, otherwise same provider or 'none'). Include exact ownedPaths for tasks that should run safely in parallel. Set dependsOn, conflicts and locks where needed. Check all IDs exist and dependencies are acyclic.",
         "Append directly to the appropriate ROADMAP.json milestones using new unique IDs. Set status todo and phase queued. Never create startApproval or linkedThreadId, launch workers, or approve a task. Re-read before writing, preserve concurrent changes and validate the JSON. Stop short if you run out of evidence. Report added counts, independent work and bottlenecks per project.",
       ].join("\n");
     case "split-goal":
@@ -666,25 +749,34 @@ export function quickActionInstruction(
   }
 }
 
+export function buildStarterRoadmapPrompt(projectName: string): string {
+  return [
+    `Inspect ${projectName} (README, package/project files, recent git history, and top-level structure) and create an initial ROADMAP.json with 1-2 focused milestones and 5-8 starter tasks.`,
+    "Keep each task crisp, concrete, and independently testable with 2-3 acceptance criteria, a sensible category, dependsOn links where order matters, and any open product/UX choices in decisions[].",
+    "Set status to 'todo' and phase to 'ready'. Include ownedPaths where you want tasks to be eligible for parallel execution (optional for sequential tasks). Never add startApproval or launch workers yourself.",
+    "Reply in 4-6 short lines summarizing the milestones and which 1-2 tasks are best to run first.",
+  ].join("\n");
+}
+
 export function buildPlaytestIngestPrompt(input: {
   readonly projectName: string;
   readonly notes: string;
   readonly autoApproveUnambiguous: boolean;
 }): string {
   return [
-    `Process my raw playtest voice notes for ${input.projectName} and turn them directly into crisp tasks in ROADMAP.json:`,
+    `Process my raw session feedback notes for ${input.projectName} and turn them directly into crisp tasks in ROADMAP.json:`,
     "",
-    "Playtest notes:",
+    "Session notes:",
     input.notes.trim(),
     "",
     "Instructions:",
-    "1. Read ROADMAP.json (including pmMemory and existing tasks) and inspect only the relevant files needed to scope accurate ownedPaths and acceptance criteria.",
-    "2. Split the notes into distinct, non-overlapping tasks with source: 'playtest', clear short titles, category, ownedPaths, 2-4 testable acceptance criteria, model, effort, resourceProfile, verifier, and priority (+1 or +2 for high-impact playtest findings).",
-    "3. Maximize my creative control: for any task with an open feel, balance, rule, UI, or art-direction trade-off, DO NOT guess—attach 1-2 crisp items to that task's decisions[] array: { id, question, context, options: [2-4 short choices], recommendation }. Tasks with open decisions stay blocked from auto-start until I answer in the dashboard.",
+    "1. Read ROADMAP.json (including pmMemory and existing tasks) and inspect only the relevant files needed to scope accurate acceptance criteria and optional ownedPaths.",
+    "2. Split the notes into distinct, focused tasks with source: 'playtest', clear short titles, category, 2-4 testable acceptance criteria, model, effort, resourceProfile, verifier, and priority (+1 or +2 for high-impact findings).",
+    "3. Keep the owner in control: for any task with an open UX, behavior, architecture, or visual trade-off, do not guess. Attach 1-2 crisp items to that task's decisions[] array: { id, question, context, options: [2-4 short choices], recommendation }. Tasks with open decisions stay blocked from auto-start until answered in the dashboard.",
     input.autoApproveUnambiguous
-      ? "4. For purely unambiguous bugfixes or explicit tweaks with zero open decisions, set phase: 'approved' and status: 'todo' so they are ready for 1-click auto-queue. For tasks with open decisions, set phase: 'queued' and status: 'todo'."
+      ? "4. For purely unambiguous bugfixes or explicit tweaks with zero open decisions, set phase: 'approved' and status: 'todo' so they are ready for 1-click queueing. For tasks with open decisions, set phase: 'queued' and status: 'todo'."
       : "4. Set phase: 'queued' and status: 'todo' on newly created tasks. Never add startApproval or launch workers yourself.",
-    "5. Also update pmMemory with a concise playtest summary bullet if helpful, then reply in 4-6 short lines listing created task IDs and which ones need my design decision.",
+    "5. Also update pmMemory with a concise summary bullet if helpful, then reply in 4-6 short lines listing created task IDs and which ones need a decision.",
   ].join("\n");
 }
 
@@ -955,8 +1047,8 @@ export function scheduled(t: RoadmapTask, now: number) {
     Date.parse(t.startApproval.expiresAt) > now
   );
 }
-export function autoStartIssue(t: RoadmapTask) {
-  return startIssue({ ...t, phase: "queued" });
+export function autoStartIssue(t: RoadmapTask, options?: StartIssueOptions) {
+  return startIssue({ ...t, phase: "queued" }, options);
 }
 export function withStartDecision(t: RoadmapTask, token: string | null, now: number): RoadmapTask {
   const copy = structuredClone(t);
@@ -1033,6 +1125,7 @@ export function withTaskSettings(
   >,
   now: number,
   token: string,
+  availableModels?: readonly RoadmapModelKey[],
 ): RoadmapTask {
   const next = { ...t, ...patch };
   if (!next.prompt?.trim() || next.prompt.trim() === (t.summary || t.title)) delete next.prompt;
@@ -1042,8 +1135,7 @@ export function withTaskSettings(
     next.acceptance = cleaned.length > 0 ? cleaned : t.acceptance;
   }
   if (patch.ownedPaths !== undefined) {
-    const cleaned = patch.ownedPaths.map((p) => p.trim()).filter(Boolean);
-    next.ownedPaths = cleaned.length > 0 ? cleaned : t.ownedPaths;
+    next.ownedPaths = patch.ownedPaths.map((p) => p.trim()).filter(Boolean);
   }
   if (typeof next.priority === "number") {
     const clamped = Math.max(-5, Math.min(5, Math.round(next.priority)));
@@ -1053,13 +1145,26 @@ export function withTaskSettings(
   if (patch.queueOrder !== undefined && !Number.isFinite(patch.queueOrder)) {
     delete next.queueOrder;
   }
-  if (roadmapRoutes[next.model].instanceId === roadmapRoutes[next.verifier].instanceId) {
-    next.verifier =
-      roadmapRoutes[t.model].instanceId !== roadmapRoutes[next.model].instanceId
-        ? t.model
-        : next.model === "astra"
-          ? "gemini"
-          : "astra";
+  // When switching the worker model without explicitly picking a verifier, keep cross-provider review
+  // automatically if another provider is available. Always honor an explicit verifier or "none".
+  if (
+    patch.model !== undefined &&
+    patch.verifier === undefined &&
+    next.verifier !== NO_VERIFIER &&
+    roadmapRoutes[next.model].instanceId === roadmapRoutes[next.verifier].instanceId
+  ) {
+    const pool =
+      availableModels && availableModels.length > 0 ? availableModels : ROADMAP_MODEL_ORDER;
+    const alt = pool.find(
+      (k) => roadmapRoutes[k].instanceId !== roadmapRoutes[next.model].instanceId,
+    );
+    if (alt) {
+      next.verifier =
+        roadmapRoutes[t.model].instanceId !== roadmapRoutes[next.model].instanceId &&
+        pool.includes(t.model)
+          ? t.model
+          : alt;
+    }
   }
   delete next.routeAutomatically;
   delete next.queueReason;

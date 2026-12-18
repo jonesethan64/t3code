@@ -283,7 +283,7 @@ export function WorkflowPanel({
             </>
           )}
           <label className="sm:col-span-2">
-            <T>Playtest feedback · one requirement per line</T>
+            <T>Review feedback · one requirement per line</T>
             <textarea
               className="block w-full rounded border bg-transparent p-1"
               name="feedback"

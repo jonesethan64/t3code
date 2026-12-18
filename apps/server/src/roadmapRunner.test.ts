@@ -382,7 +382,7 @@ describe("roadmap operations", () => {
         }),
       ).rejects.toThrow("Invalid approval");
 
-      // Answer the decision, re-register with positive paceDelta -> launches & injects Creative Direction.
+      // Answer the decision, re-register with positive paceDelta -> launches & injects Owner Decisions.
       docWithDecision.milestones[0].tasks[1].decisions[0].answer = "Close";
       const token2 = randomUUID();
       docWithDecision.milestones[0].tasks[1].startApproval = { token: token2, expiresAt };
@@ -399,7 +399,7 @@ describe("roadmap operations", () => {
       tasks = await runTick(false);
       expect(tasks[1]?.phase).toBe("running");
       expect(launches).toHaveLength(1);
-      expect(launches[0]?.initialMessage?.text).toContain("Creative Direction (Owner Decisions):");
+      expect(launches[0]?.initialMessage?.text).toContain("Owner Decisions:");
       expect(launches[0]?.initialMessage?.text).toContain("Close");
     } finally {
       await rm(temp, { recursive: true, force: true });

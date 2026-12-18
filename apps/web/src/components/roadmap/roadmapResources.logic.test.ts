@@ -92,7 +92,7 @@ describe("roadmapResources.logic", () => {
 
   it("infers resource profiles and formats/parses schedule times cleanly", () => {
     expect(inferResourceProfile({ title: "RunUAT BuildCookRun Shipping" })).toBe("heavy");
-    expect(inferResourceProfile({ title: "Fix 63px dim overlay gap" })).toBe("light");
+    expect(inferResourceProfile({ title: "Fix header alignment gap" })).toBe("light");
     expect(formatMinutesAsTime(9 * 60 + 30)).toBe("09:30");
     expect(parseTimeToMinutes("21:45")).toBe(21 * 60 + 45);
   });

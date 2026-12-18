@@ -18,6 +18,7 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
 } from "@t3tools/contracts";
 import {
+  NO_VERIFIER,
   compareQueueItems,
   evidenceIssue,
   holdReason,
@@ -327,29 +328,31 @@ export async function tick(
               t.queueReason = "Not enabled by host policy";
               continue;
             }
-            if (!t.reviewThreadId) verify = true;
+            if (t.verifier !== NO_VERIFIER && !t.reviewThreadId) verify = true;
             else if (
-              !review?.worktreePath ||
-              review.status !== "completed" ||
-              review.pendingRuntimeRequest ||
-              review.archivedAt
+              t.verifier !== NO_VERIFIER &&
+              (!review?.worktreePath ||
+                review.status !== "completed" ||
+                review.pendingRuntimeRequest ||
+                review.archivedAt)
             )
               throw Error("Review needs attention");
             else {
-              if (
-                review.providerInstanceId === worker.providerInstanceId ||
-                review.providerInstanceId !== roadmapRoute(t.verifier)?.instanceId ||
-                review.worktreePath === dir
-              )
-                throw Error("Independent provider required");
-              const result = await reportFile(review.worktreePath, "t3-review.json");
-              if (
-                result.commit !== head ||
-                result.passed !== true ||
-                (await git(review.worktreePath, "rev-parse", "HEAD")) !== head
-              ) {
-                transition(t, "changes requested", String(result.findings ?? "Review failed"));
-                continue;
+              if (t.verifier !== NO_VERIFIER && review?.worktreePath) {
+                if (
+                  review.providerInstanceId !== roadmapRoute(t.verifier)?.instanceId ||
+                  review.worktreePath === dir
+                )
+                  throw Error("Configured verifier provider in a separate worktree required");
+                const result = await reportFile(review.worktreePath, "t3-review.json");
+                if (
+                  result.commit !== head ||
+                  result.passed !== true ||
+                  (await git(review.worktreePath, "rev-parse", "HEAD")) !== head
+                ) {
+                  transition(t, "changes requested", String(result.findings ?? "Review failed"));
+                  continue;
+                }
               }
               t.reviewedCommit = head;
               const issue = evidenceIssue(t, head);
@@ -358,9 +361,9 @@ export async function tick(
                 const d = receipt.delivery;
                 if (
                   !receipt.worker ||
-                  d.review?.head !== head ||
-                  d.review.thread !== t.reviewThreadId ||
-                  receipt.worker !== t.linkedThreadId
+                  receipt.worker !== t.linkedThreadId ||
+                  (t.verifier !== NO_VERIFIER &&
+                    (d.review?.head !== head || d.review.thread !== t.reviewThreadId))
                 )
                   throw Error("Review does not match approval");
                 if (!d.url) {
@@ -543,11 +546,9 @@ export async function tick(
                   ? "Waiting for positive pace delta vs target"
                   : !model || !route || !(quota[model]! >= t.estimatedQuotaPercent)
                     ? "Quota or model unavailable"
-                    : route.instanceId === roadmapRoute(verify ? t.model : t.verifier)?.instanceId
-                      ? "Choose independent providers"
-                      : !t.acceptance.length
-                        ? "Define acceptance criteria"
-                        : null);
+                    : !t.acceptance.length
+                      ? "Define acceptance criteria"
+                      : null);
             if (why || !route || !model) {
               if (t.queueReason !== why && why) {
                 t.queueReason = why;
@@ -595,7 +596,7 @@ export async function tick(
             const text =
               (t.prompt ? t.prompt + "\n\n" : "") +
               (decisions.length > 0
-                ? "Creative Direction (Owner Decisions):\n" +
+                ? "Owner Decisions:\n" +
                   decisions.map((d) => `- ${d.question} -> ${d.answer}`).join("\n") +
                   "\n\n"
                 : "") +
@@ -614,7 +615,9 @@ export async function tick(
                   ". Test all acceptance criteria and inspect evidence " +
                   JSON.stringify(t.report) +
                   ". Leave source unchanged. Write JSON {commit,passed,findings} to the file returned by git rev-parse --git-path t3-review.json."
-                : "Implement, test and commit. Write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the file returned by git rev-parse --git-path t3-report.json. Use full HEAD, exact criterion text, actual test results and visual evidence where relevant. The server requests independent review.");
+                : t.verifier === NO_VERIFIER
+                  ? "Implement, test, self-review, and commit. Write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the file returned by git rev-parse --git-path t3-report.json. Use full HEAD, exact criterion text, actual test results and visual evidence where relevant."
+                  : "Implement, test and commit. Write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the file returned by git rev-parse --git-path t3-report.json. Use full HEAD, exact criterion text, actual test results and visual evidence where relevant. The server requests independent review.");
             try {
               if (!verify) await consumeTicket(approvalsPath, root, approvedTask, id, delivery);
               else if (receipt?.delivery)

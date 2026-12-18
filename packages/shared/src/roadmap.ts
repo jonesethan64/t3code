@@ -13,6 +13,8 @@ export const roadmapRoutes = {
     effortOptionId: "effort",
   },
 } as const;
+export const NO_VERIFIER = "none";
+
 export function roadmapRoute(key: string) {
   return Object.hasOwn(roadmapRoutes, key)
     ? roadmapRoutes[key as keyof typeof roadmapRoutes]
@@ -143,7 +145,7 @@ export function evidenceIssue(t: Job, head: string) {
     )
   )
     return "Missing acceptance evidence";
-  if (t.reviewedCommit !== head) return "Independent review required";
+  if (t.verifier !== NO_VERIFIER && t.reviewedCommit !== head) return "Independent review required";
   return null;
 }
 function clean(p: string) {
@@ -308,15 +310,24 @@ export function startScope(t: Job) {
     ...(t.decisions?.length ? [t.decisions] : []),
   ]);
 }
-export function startIssue(t: Job) {
+export interface StartIssueOptions {
+  readonly requireOwnedPaths?: boolean;
+  readonly requireCrossProviderVerifier?: boolean;
+}
+
+export function startIssue(t: Job, options?: StartIssueOptions) {
   if (t.status !== "todo" || phaseOf(t) !== "queued" || t.linkedThreadId)
     return "Queue an unstarted task";
   const pendingDecisions = openDecisions(t).length;
   if (pendingDecisions > 0)
     return `Answer ${pendingDecisions} design ${pendingDecisions === 1 ? "decision" : "decisions"} first`;
   if (!t.acceptance.length) return "Add acceptance criteria";
-  if (!t.ownedPaths.length) return "Add owned paths";
-  if (t.model.split("-")[0] === t.verifier.split("-")[0])
+  if (options?.requireOwnedPaths && !t.ownedPaths.length) return "Add owned paths";
+  if (
+    options?.requireCrossProviderVerifier &&
+    t.verifier !== NO_VERIFIER &&
+    t.model.split("-")[0] === t.verifier.split("-")[0]
+  )
     return "Choose a different verifier provider";
   return null;
 }

@@ -28,6 +28,7 @@ import {
   inferTaskCategory,
   scheduled,
   type RoadmapMilestone,
+  type RoadmapModelKey,
   type RoadmapTask,
   type TriageDecision,
 } from "./roadmapDashboard.logic";
@@ -65,6 +66,7 @@ export function TaskInspectorDrawer({
   activityLabel,
   admissionReason,
   quotaMap,
+  availableModels,
   onJumpToTask,
   onChangeTask,
   onAnswerDecision,
@@ -88,6 +90,7 @@ export function TaskInspectorDrawer({
   readonly activityLabel: string;
   readonly admissionReason: string | null;
   readonly quotaMap: Record<string, number>;
+  readonly availableModels?: readonly RoadmapModelKey[];
   readonly onJumpToTask: (project: EnvironmentProject, task: RoadmapTask) => void;
   readonly onChangeTask: (fn: (job: Job) => void) => Promise<void>;
   readonly onAnswerDecision: (decisionId: string, answer: string) => Promise<boolean>;
@@ -292,6 +295,7 @@ export function TaskInspectorDrawer({
                 pending={saving || launching}
                 live={live}
                 hold={hold ?? admissionReason}
+                {...(availableModels ? { availableModels } : {})}
                 update={onUpdateSettings}
                 triage={onTriage}
                 decide={onDecideStart}

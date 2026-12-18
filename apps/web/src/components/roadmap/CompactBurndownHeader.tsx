@@ -200,9 +200,15 @@ export function CompactBurndownHeader({
             )}
           >
             <FlameIcon className="size-3 text-success" />
-            <T>
-              Burn first: <Var>{topPick.shortLabel}</Var>
-            </T>
+            {ranked.length === 1 ? (
+              <T>
+                Pace: <Var>{topPick.shortLabel}</Var>
+              </T>
+            ) : (
+              <T>
+                Burn first: <Var>{topPick.shortLabel}</Var>
+              </T>
+            )}
             <span className="font-mono text-success">
               {topDelta >= 0 ? `+${topDelta}%` : `${topDelta}%`}
             </span>
@@ -514,9 +520,15 @@ export function CompactBurndownHeader({
             iconClassName="size-3"
           />
           <span className="font-semibold">
-            <T>
-              Burn first: <Var>{topPick.shortLabel}</Var>
-            </T>
+            {ranked.length === 1 ? (
+              <T>
+                Pace: <Var>{topPick.shortLabel}</Var>
+              </T>
+            ) : (
+              <T>
+                Burn first: <Var>{topPick.shortLabel}</Var>
+              </T>
+            )}
           </span>
           <span
             className={cn(

@@ -3,7 +3,14 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { executeAtomQuery, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { ProviderInstanceId } from "@t3tools/contracts";
-import { holdReason, openDecisions, phaseOf, startScope, type Job } from "@t3tools/shared/roadmap";
+import {
+  NO_VERIFIER,
+  holdReason,
+  openDecisions,
+  phaseOf,
+  startScope,
+  type Job,
+} from "@t3tools/shared/roadmap";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   AlertTriangleIcon,
@@ -11,10 +18,10 @@ import {
   BotIcon,
   ChartLineIcon,
   CpuIcon,
-  Gamepad2Icon,
   InboxIcon,
   ListChecksIcon,
   MessageCircleIcon,
+  NotebookPenIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -60,6 +67,7 @@ import {
   autoStartIssue,
   buildModelPaceDeltaMap,
   buildPlaytestIngestPrompt,
+  buildStarterRoadmapPrompt,
   buildTaskKickoffPrompt,
   countDocumentTasks,
   createEmptyRoadmapDocument,
@@ -68,12 +76,14 @@ import {
   inferTaskCategory,
   isModelAbovePaceTarget,
   isRoadmapModelKey,
+  isRoadmapVerifierKey,
   modelOptionsForEffort,
   nextTaskIdForDocument,
   orderQueueEntries,
   parseRoadmapDocument,
   quickActionInstruction,
   readQueuePreferences,
+  resolveAvailableModels,
   saveQueuePreferences,
   scheduled,
   serializeRoadmapDocument,
@@ -90,6 +100,7 @@ import {
   type RoadmapQueuePreferences,
   type RoadmapTask,
   type RoadmapTaskStatus,
+  type RoadmapVerifierKey,
   type TaskSortDirection,
   type TaskSortKey,
   type TriageDecision,
@@ -207,10 +218,10 @@ export function RoadmapPage() {
   const [draftTitle, setDraftTitle] = useState("");
   const [draftSummary, setDraftSummary] = useState("");
   const [draftAcceptance, setDraftAcceptance] = useState("");
-  const [draftModel, setDraftModel] = useState<RoadmapModelKey>("astra");
+  const [draftModel, setDraftModel] = useState<RoadmapModelKey | null>(null);
   const [draftEffort, setDraftEffort] = useState<RoadmapEffortLevel>("high");
   const [draftResourceProfile, setDraftResourceProfile] = useState<ResourceProfile>("medium");
-  const [draftVerifier, setDraftVerifier] = useState<RoadmapModelKey>("gemini");
+  const [draftVerifier, setDraftVerifier] = useState<RoadmapVerifierKey | null>(null);
   const [draftQuota, setDraftQuota] = useState(8);
 
   const loadRoadmaps = useEffectEvent(async (_signature: string, _tick: number) => {
@@ -423,7 +434,27 @@ export function RoadmapPage() {
     };
   }, []);
 
-  // Live Burndown pace advisor
+  // Live Burndown pace advisor & dynamic provider filtering
+  const availableModelsInfo = resolveAvailableModels(presentations);
+  const effectiveDraftModel = draftModel ?? availableModelsInfo.defaultModel;
+  const effectiveDraftVerifier =
+    draftVerifier ?? availableModelsInfo.defaultVerifierFor(effectiveDraftModel);
+  const draftModelOptions = availableModelsInfo.models.includes(effectiveDraftModel)
+    ? availableModelsInfo.models
+    : [effectiveDraftModel, ...availableModelsInfo.models];
+  const draftWorkerInstance = ROADMAP_MODELS[effectiveDraftModel].instanceId;
+  const draftVerifierOptions: readonly RoadmapModelKey[] = [
+    ...availableModelsInfo.models.filter(
+      (k) => ROADMAP_MODELS[k].instanceId !== draftWorkerInstance,
+    ),
+    ...availableModelsInfo.models.filter(
+      (k) => ROADMAP_MODELS[k].instanceId === draftWorkerInstance,
+    ),
+    ...(effectiveDraftVerifier !== NO_VERIFIER &&
+    !availableModelsInfo.models.includes(effectiveDraftVerifier)
+      ? [effectiveDraftVerifier]
+      : []),
+  ];
   const burndownState = readBurndownProfilesState();
   const activeProfile =
     burndownState.profiles.find((p) => p.id === burndownState.activeProfileId) ??
@@ -472,10 +503,10 @@ export function RoadmapPage() {
         .split(",")
         .map((p) => p.trim())
         .filter(Boolean),
-      model: draftModel,
+      model: effectiveDraftModel,
       effort: draftEffort,
       resourceProfile: draftResourceProfile,
-      verifier: draftVerifier,
+      verifier: effectiveDraftVerifier,
       estimatedQuotaPercent: Math.max(1, Math.min(50, draftQuota)),
       status: "todo",
     };
@@ -641,7 +672,13 @@ export function RoadmapPage() {
           ...ms,
           tasks: ms.tasks.map((t) => {
             if (t.id !== task.id) return t;
-            updatedTask = withTaskSettings(t, patch, Date.now(), crypto.randomUUID());
+            updatedTask = withTaskSettings(
+              t,
+              patch,
+              Date.now(),
+              crypto.randomUUID(),
+              availableModelsInfo.models,
+            );
             return updatedTask;
           }),
         })),
@@ -820,7 +857,7 @@ export function RoadmapPage() {
     if (ok) {
       toastManager.add({
         type: "success",
-        title: gt`Creative decision saved for ${task.id}`,
+        title: gt`Decision saved for ${task.id}`,
       });
     }
     return ok;
@@ -855,7 +892,7 @@ export function RoadmapPage() {
     setShowPmPane(true);
     const label = project ? project.title : "all projects";
     const base = quickActionInstruction("discuss", label);
-    const text = seedNotes ? `${base}\n\nPlaytest notes to discuss first:\n${seedNotes}` : base;
+    const text = seedNotes ? `${base}\n\nSession notes to discuss first:\n${seedNotes}` : base;
     setPendingPmPrompt(text);
     toastManager.add({
       type: "info",
@@ -987,6 +1024,11 @@ export function RoadmapPage() {
   const visibleDocs = visibleProjects
     .map((p) => docsByProject[projectKeyOf(p)])
     .filter((d): d is ProjectRoadmapDocument => Boolean(d));
+  const visibleTotalTasks = visibleDocs.reduce(
+    (sum, doc) => sum + countDocumentTasks(doc).total,
+    0,
+  );
+  const starterProject = activeProject ?? liveProjects[0] ?? null;
 
   const contentArea = workspaceAreaProps("home", 1, gt`Home`);
   const smartQueueProjects = activeProject ? [activeProject] : liveProjects;
@@ -1407,8 +1449,8 @@ export function RoadmapPage() {
               disabled={!playtestProject}
               onClick={() => setShowPlaytestPanel((prev) => !prev)}
             >
-              <Gamepad2Icon className="size-3.5" />
-              <T>Playtest</T>
+              <NotebookPenIcon className="size-3.5" />
+              <T>Notes</T>
             </Button>
             <Button
               size="xs"
@@ -1529,6 +1571,8 @@ export function RoadmapPage() {
                     runningUsage={runningUsage}
                     paceDeltaMap={paceDeltaMap}
                     hasLivePace={hasLivePace}
+                    availableModels={availableModelsInfo.models}
+                    hasMultipleProviders={availableModelsInfo.hasMultipleProviders}
                     smartQueueCount={smartQueueReadyCount}
                     onSmartAutoQueue={
                       smartQueueProjects.length > 0 ? () => void handleSmartAutoQueueAll() : null
@@ -1648,7 +1692,7 @@ export function RoadmapPage() {
                       </Select>
 
                       <Select
-                        value={draftModel}
+                        value={effectiveDraftModel}
                         onValueChange={(value) => {
                           if (isRoadmapModelKey(value)) setDraftModel(value);
                         }}
@@ -1658,10 +1702,10 @@ export function RoadmapPage() {
                           size="compact"
                           variant="default"
                         >
-                          <SelectValue>{m(ROADMAP_MODELS[draftModel].label)}</SelectValue>
+                          <SelectValue>{m(ROADMAP_MODELS[effectiveDraftModel].label)}</SelectValue>
                         </SelectTrigger>
                         <SelectPopup align="start" alignItemWithTrigger={false}>
-                          {ROADMAP_MODEL_ORDER.map((key) => (
+                          {draftModelOptions.map((key) => (
                             <SelectItem key={key} value={key}>
                               {m(ROADMAP_MODELS[key].label)}
                             </SelectItem>
@@ -1670,18 +1714,23 @@ export function RoadmapPage() {
                       </Select>
 
                       <Select
-                        value={draftVerifier}
+                        value={effectiveDraftVerifier}
                         onValueChange={(value) => {
-                          if (isRoadmapModelKey(value)) setDraftVerifier(value);
+                          if (isRoadmapVerifierKey(value)) setDraftVerifier(value);
                         }}
                       >
                         <SelectTrigger aria-label={gt`Verifier`} size="compact" variant="default">
                           <SelectValue>
-                            {gt`Verifier: ${{ label: m(ROADMAP_MODELS[draftVerifier].shortLabel) }}`}
+                            {effectiveDraftVerifier === NO_VERIFIER
+                              ? gt`Verifier: Self-check`
+                              : gt`Verifier: ${{ label: m(ROADMAP_MODELS[effectiveDraftVerifier].shortLabel) }}`}
                           </SelectValue>
                         </SelectTrigger>
                         <SelectPopup align="start" alignItemWithTrigger={false}>
-                          {ROADMAP_MODEL_ORDER.map((key) => (
+                          <SelectItem value={NO_VERIFIER}>
+                            {gt`No separate review (self-check)`}
+                          </SelectItem>
+                          {draftVerifierOptions.map((key) => (
                             <SelectItem key={key} value={key}>
                               {m(ROADMAP_MODELS[key].label)}
                             </SelectItem>
@@ -1775,7 +1824,7 @@ export function RoadmapPage() {
                       type="text"
                       value={draftPaths}
                       onChange={(e) => setDraftPaths(e.target.value)}
-                      placeholder={gt`Owned files or folders for auto-start (comma separated)`}
+                      placeholder={gt`Owned files or folders (optional, only needed for parallel runs)`}
                       className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs"
                     />
                     <textarea
@@ -1807,340 +1856,415 @@ export function RoadmapPage() {
                   </form>
                 ) : null}
 
-                {/* Single Calm Task Map Control Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card/30 px-2.5 py-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <div className="relative">
-                      <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(event) => setSearchQuery(event.target.value)}
-                        placeholder={gt`Search tasks & links...`}
-                        className="h-7 w-44 rounded-md border border-border bg-background pr-7 pl-8 text-xs text-foreground outline-none focus:border-ring sm:w-52"
-                      />
-                      {searchQuery ? (
-                        <button
-                          type="button"
-                          onClick={() => setSearchQuery("")}
-                          aria-label={gt`Clear search text`}
-                          className="absolute top-1/2 right-1.5 flex size-4 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-                        >
-                          <XIcon className="size-3" />
-                        </button>
-                      ) : null}
+                {/* Starter Onboarding Card (shown when visible projects have 0 tasks) */}
+                {liveProjects.length > 0 && visibleTotalTasks === 0 && !addingTask ? (
+                  <section className="flex flex-col items-center justify-center gap-4 rounded-xl border border-dashed border-border bg-card/35 px-6 py-10 text-center">
+                    <div className="flex size-10 items-center justify-center rounded-xl border border-border bg-background text-primary">
+                      <ListChecksIcon className="size-5" />
                     </div>
-
-                    <Select
-                      value={statusFilter}
-                      onValueChange={(value) => {
-                        if (value) setStatusFilter(value as StatusFilter);
-                      }}
-                    >
-                      <SelectTrigger
-                        aria-label={gt`Status filter`}
-                        size="xs"
-                        variant="default"
-                        className="w-auto min-w-0"
-                      >
-                        <SelectValue>{statusLabels[statusFilter]}</SelectValue>
-                      </SelectTrigger>
-                      <SelectPopup align="start" alignItemWithTrigger={false}>
-                        <SelectItem value="active">{gt`Active`}</SelectItem>
-                        <SelectItem value="decisions">
-                          {pendingDecisionEntries.length > 0
-                            ? gt`Needs decision (${{ count: pendingDecisionEntries.length }})`
-                            : gt`Needs decision`}
-                        </SelectItem>
-                        <SelectItem value="todo">{gt`Queued / Todo`}</SelectItem>
-                        <SelectItem value="in-progress">{gt`Running`}</SelectItem>
-                        <SelectItem value="approved">{gt`Staged approved`}</SelectItem>
-                        <SelectItem value="done">{gt`Done`}</SelectItem>
-                        <SelectItem value="deferred">{gt`Deferred`}</SelectItem>
-                        <SelectItem value="rejected">{gt`Rejected`}</SelectItem>
-                        <SelectItem value="all">{gt`All tasks`}</SelectItem>
-                      </SelectPopup>
-                    </Select>
-
-                    <Select
-                      value={modelFilter}
-                      onValueChange={(value) => {
-                        if (value === "all" || isRoadmapModelKey(value)) {
-                          setModelFilter(value);
-                        }
-                      }}
-                    >
-                      <SelectTrigger
-                        aria-label={gt`Model filter`}
-                        size="xs"
-                        variant="default"
-                        className="w-auto min-w-0"
-                      >
-                        <SelectValue>
-                          {modelFilter === "all"
-                            ? gt`Model: All`
-                            : gt`Model: ${{ label: m(ROADMAP_MODELS[modelFilter].shortLabel) }}`}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectPopup align="start" alignItemWithTrigger={false}>
-                        <SelectItem value="all">{gt`All models`}</SelectItem>
-                        {ROADMAP_MODEL_ORDER.map((key) => (
-                          <SelectItem key={key} value={key}>
-                            {m(ROADMAP_MODELS[key].label)}
-                          </SelectItem>
-                        ))}
-                      </SelectPopup>
-                    </Select>
-
-                    <ToggleGroup
-                      aria-label={gt`Task map swimlanes`}
-                      variant="segmented"
-                      value={[mapAxis]}
-                      onValueChange={(vals) => {
-                        const v = vals[0];
-                        if (v === "category" || v === "milestone") setMapAxis(v);
-                      }}
-                    >
-                      <Toggle value="category">
-                        <T>Categories</T>
-                      </Toggle>
-                      <Toggle value="milestone">
-                        <T>Milestones</T>
-                      </Toggle>
-                    </ToggleGroup>
-
-                    <div className="flex items-center gap-0.5">
-                      <Select
-                        value={sortKey}
-                        onValueChange={(value) => {
-                          if (TASK_SORT_OPTIONS.some((o) => o.key === value)) {
-                            setSortKey(value as TaskSortKey);
-                          }
-                        }}
-                      >
-                        <SelectTrigger
-                          aria-label={gt`Order tasks by`}
-                          size="xs"
-                          variant="ghost"
-                          className="w-auto min-w-0"
-                        >
-                          <SelectValue>
-                            {gt`Order: ${{
-                              label: m(
-                                TASK_SORT_OPTIONS.find((o) => o.key === sortKey)?.label ??
-                                  TASK_SORT_OPTIONS[0]!.label,
-                              ),
-                            }}`}
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectPopup align="start" alignItemWithTrigger={false}>
-                          {TASK_SORT_OPTIONS.map((opt) => (
-                            <SelectItem key={opt.key} value={opt.key}>
-                              {m(opt.label)}
-                            </SelectItem>
-                          ))}
-                        </SelectPopup>
-                      </Select>
-                      {sortKey !== "smart" ? (
+                    <div className="max-w-lg space-y-1.5">
+                      <h2 className="text-sm font-semibold text-foreground">
+                        {starterProject && activeProject ? (
+                          <T>
+                            Start your roadmap for <Var>{starterProject.title}</Var>
+                          </T>
+                        ) : (
+                          <T>Start your first project roadmap</T>
+                        )}
+                      </h2>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        <T>
+                          Turn goals into small, reviewable tasks stored in ROADMAP.json. Scan your
+                          repository to draft starter tasks, brainstorm with the PM agent first, or
+                          add a task manually.
+                        </T>
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {starterProject ? (
                         <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          onClick={() => setSortDir((d) => (d === "desc" ? "asc" : "desc"))}
-                          aria-label={gt`Toggle sort direction`}
-                          title={sortDir === "desc" ? gt`Descending` : gt`Ascending`}
+                          size="sm"
+                          variant="default"
+                          onClick={() => {
+                            setSelectedProjectKey(projectKeyOf(starterProject));
+                            setShowPmPane(true);
+                            setPendingPmPrompt(buildStarterRoadmapPrompt(starterProject.title));
+                          }}
                         >
-                          <ArrowDownUpIcon className="size-3" />
+                          <BotIcon className="size-3.5" />
+                          <T>Generate starter roadmap</T>
                         </Button>
                       ) : null}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      size="xs"
-                      variant={showConflicts ? "secondary" : "ghost"}
-                      onClick={() => setShowConflicts((prev) => !prev)}
-                      title={gt`Always show parallel conflict links (hovering any task always reveals its conflicts)`}
-                    >
-                      <AlertTriangleIcon className="size-3 text-warning" />
-                      <T>Conflicts</T>
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant={fitsBudgetOnly ? "secondary" : "ghost"}
-                      onClick={() => setFitsBudgetOnly((prev) => !prev)}
-                      title={gt`Only show tasks that fit your current PC budget`}
-                    >
-                      <CpuIcon className="size-3" />
-                      <T>Fits budget</T>
-                    </Button>
-                    {activeProject && activeDoc ? (
                       <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => syncDecisionsToPm(activeProject, activeDoc)}
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleStartVoiceDiscussion(activeProject)}
                       >
-                        <BotIcon className="size-3" />
-                        <T>Sync PM</T>
+                        <MessageCircleIcon className="size-3.5" />
+                        <T>Brainstorm first</T>
                       </Button>
-                    ) : null}
-                  </div>
-                </div>
-
-                {/* Contextual Batch Selection Action Bar (only shown when tasks are checked) */}
-                {totalSelectedCount > 0 ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/[0.05] px-3 py-1.5 text-xs">
-                    <span className="font-medium text-foreground tabular-nums">
-                      <T>
-                        <Var>{totalSelectedCount}</Var> selected
-                      </T>
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {totalApproving > 0 ? (
-                        <Button
-                          size="xs"
-                          disabled={saving}
-                          onClick={async () => {
-                            for (const bucket of chosenByProject) {
-                              if (bucket.approving.length > 0) {
-                                await decideStarts(bucket.project, bucket.approving, true);
-                              }
-                            }
-                          }}
-                        >
-                          <T>
-                            Queue <Var>{totalApproving}</Var> selected
-                          </T>
-                        </Button>
-                      ) : null}
-                      {totalRevoking > 0 ? (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          disabled={saving}
-                          onClick={async () => {
-                            for (const bucket of chosenByProject) {
-                              if (bucket.revoking.length > 0) {
-                                await decideStarts(bucket.project, bucket.revoking, false);
-                              }
-                            }
-                          }}
-                        >
-                          <T>
-                            Remove <Var>{totalRevoking}</Var> from queue
-                          </T>
-                        </Button>
-                      ) : null}
-                      <Button size="xs" variant="ghost" onClick={() => setSelectedTasks(new Set())}>
-                        <T>Clear</T>
+                      <Button size="sm" variant="ghost" onClick={() => setAddingTask(true)}>
+                        <PlusIcon className="size-3.5" />
+                        <T>Add a task manually</T>
                       </Button>
                     </div>
-                  </div>
+                    {!availableModelsInfo.hasMultipleProviders ? (
+                      <p className="max-w-md text-3xs text-muted-foreground">
+                        <T>
+                          Single-provider mode is active: tasks use same-provider or self-review,
+                          and tasks without owned paths run sequentially.
+                        </T>
+                      </p>
+                    ) : null}
+                  </section>
                 ) : null}
 
-                {/* Subtle Review Inbox Notice (only when items await sign-off) */}
-                {inboxEntries.length > 0 ? (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/30 px-3 py-1.5 text-xs">
-                    <span className="flex items-center gap-1.5 text-muted-foreground">
-                      <InboxIcon className="size-3.5 text-warning" />
-                      <T>
-                        <Var>{inboxEntries.length}</Var> item(s) waiting in Review Inbox
-                      </T>
-                    </span>
-                    <Button size="xs" variant="ghost" onClick={() => setView("inbox")}>
-                      <T>Open Inbox →</T>
-                    </Button>
-                  </div>
-                ) : null}
-
-                {/* Subtle Legend & Interaction Hint */}
-                <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-4xs text-muted-foreground">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        aria-hidden
-                        className="inline-block h-0.5 w-4 rounded bg-muted-foreground/60"
-                      />
-                      <T>Depends on</T>
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        aria-hidden
-                        className="inline-block h-0.5 w-4 border-t-2 border-dashed border-info"
-                      />
-                      <T>Active upstream</T>
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        aria-hidden
-                        className="inline-block h-0.5 w-4 border-t-2 border-dashed border-warning"
-                      />
-                      <T>Parallel conflict</T>
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="hidden sm:inline">
-                      <T>Hover any task to trace dependencies &amp; conflicts · Click to edit</T>
-                    </span>
-                    {activeDoc && (activeDoc.vision || activeDoc.lastAuditNote) ? (
-                      <details className="relative">
-                        <summary className="cursor-pointer hover:text-foreground">
-                          <T>Project notes</T>
-                        </summary>
-                        <div className="mt-1 max-w-md space-y-1 rounded-lg border border-border bg-popover p-2.5 text-3xs text-popover-foreground shadow-md">
-                          {activeDoc.vision ? <p>{activeDoc.vision}</p> : null}
-                          {activeDoc.lastAuditNote ? (
-                            <p className="text-muted-foreground">{activeDoc.lastAuditNote}</p>
+                {/* Single Calm Task Map Control Bar */}
+                {visibleTotalTasks > 0 ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card/30 px-2.5 py-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="relative">
+                          <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                          <input
+                            type="text"
+                            value={searchQuery}
+                            onChange={(event) => setSearchQuery(event.target.value)}
+                            placeholder={gt`Search tasks & links...`}
+                            className="h-7 w-44 rounded-md border border-border bg-background pr-7 pl-8 text-xs text-foreground outline-none focus:border-ring sm:w-52"
+                          />
+                          {searchQuery ? (
+                            <button
+                              type="button"
+                              onClick={() => setSearchQuery("")}
+                              aria-label={gt`Clear search text`}
+                              className="absolute top-1/2 right-1.5 flex size-4 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                            >
+                              <XIcon className="size-3" />
+                            </button>
                           ) : null}
                         </div>
-                      </details>
-                    ) : null}
-                  </div>
-                </div>
 
-                {/* Consolidated Interactive Dependency Task Map */}
-                <TaskDependencyMap
-                  projects={visibleProjects}
-                  docsByProject={docsByProject}
-                  matchesFilter={matchesTaskFilter}
-                  axis={mapAxis}
-                  sortKey={sortKey}
-                  sortDir={sortDir}
-                  showConflicts={showConflicts}
-                  selectedInspectorKey={
-                    inspectorRef ? `${inspectorRef.projectKey}:${inspectorRef.taskId}` : null
-                  }
-                  selectedTasks={selectedTasks}
-                  busyTasks={busy}
-                  now={now}
-                  saving={saving}
-                  launching={launchingId !== null}
-                  paceDeltaMap={paceDeltaMap}
-                  hasLivePace={hasLivePace}
-                  paceOnly={queuePrefs.paceOnly}
-                  preferredModel={queuePrefs.preferredModel}
-                  onSelectTask={openTaskInspector}
-                  onToggleCheck={(checkKey) =>
-                    setSelectedTasks((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(checkKey)) next.delete(checkKey);
-                      else next.add(checkKey);
-                      return next;
-                    })
-                  }
-                  onDecideStart={(project, task, approve) =>
-                    void decideStarts(project, [task], approve)
-                  }
-                  onQuickQueueLane={(project, tasks) => void decideStarts(project, tasks, true)}
-                  onAskPmCategory={(project, category) => {
-                    setSelectedProjectKey(projectKeyOf(project));
-                    setShowPmPane(true);
-                    setPendingPmPrompt(
-                      `Review the "${category}" category in ${project.title}'s ROADMAP.json: check dependencies, split any large items into smaller tasks, and flag open creative choices in decisions[].`,
-                    );
-                  }}
-                  onSyncToPm={syncDecisionsToPm}
-                />
+                        <Select
+                          value={statusFilter}
+                          onValueChange={(value) => {
+                            if (value) setStatusFilter(value as StatusFilter);
+                          }}
+                        >
+                          <SelectTrigger
+                            aria-label={gt`Status filter`}
+                            size="xs"
+                            variant="default"
+                            className="w-auto min-w-0"
+                          >
+                            <SelectValue>{statusLabels[statusFilter]}</SelectValue>
+                          </SelectTrigger>
+                          <SelectPopup align="start" alignItemWithTrigger={false}>
+                            <SelectItem value="active">{gt`Active`}</SelectItem>
+                            <SelectItem value="decisions">
+                              {pendingDecisionEntries.length > 0
+                                ? gt`Needs decision (${{ count: pendingDecisionEntries.length }})`
+                                : gt`Needs decision`}
+                            </SelectItem>
+                            <SelectItem value="todo">{gt`Queued / Todo`}</SelectItem>
+                            <SelectItem value="in-progress">{gt`Running`}</SelectItem>
+                            <SelectItem value="approved">{gt`Staged approved`}</SelectItem>
+                            <SelectItem value="done">{gt`Done`}</SelectItem>
+                            <SelectItem value="deferred">{gt`Deferred`}</SelectItem>
+                            <SelectItem value="rejected">{gt`Rejected`}</SelectItem>
+                            <SelectItem value="all">{gt`All tasks`}</SelectItem>
+                          </SelectPopup>
+                        </Select>
+
+                        {availableModelsInfo.models.length > 1 ? (
+                          <Select
+                            value={modelFilter}
+                            onValueChange={(value) => {
+                              if (value === "all" || isRoadmapModelKey(value)) {
+                                setModelFilter(value);
+                              }
+                            }}
+                          >
+                            <SelectTrigger
+                              aria-label={gt`Model filter`}
+                              size="xs"
+                              variant="default"
+                              className="w-auto min-w-0"
+                            >
+                              <SelectValue>
+                                {modelFilter === "all"
+                                  ? gt`Model: All`
+                                  : gt`Model: ${{ label: m(ROADMAP_MODELS[modelFilter].shortLabel) }}`}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectPopup align="start" alignItemWithTrigger={false}>
+                              <SelectItem value="all">{gt`All models`}</SelectItem>
+                              {availableModelsInfo.models.map((key) => (
+                                <SelectItem key={key} value={key}>
+                                  {m(ROADMAP_MODELS[key].label)}
+                                </SelectItem>
+                              ))}
+                            </SelectPopup>
+                          </Select>
+                        ) : null}
+
+                        <ToggleGroup
+                          aria-label={gt`Task map swimlanes`}
+                          variant="segmented"
+                          value={[mapAxis]}
+                          onValueChange={(vals) => {
+                            const v = vals[0];
+                            if (v === "category" || v === "milestone") setMapAxis(v);
+                          }}
+                        >
+                          <Toggle value="category">
+                            <T>Categories</T>
+                          </Toggle>
+                          <Toggle value="milestone">
+                            <T>Milestones</T>
+                          </Toggle>
+                        </ToggleGroup>
+
+                        <div className="flex items-center gap-0.5">
+                          <Select
+                            value={sortKey}
+                            onValueChange={(value) => {
+                              if (TASK_SORT_OPTIONS.some((o) => o.key === value)) {
+                                setSortKey(value as TaskSortKey);
+                              }
+                            }}
+                          >
+                            <SelectTrigger
+                              aria-label={gt`Order tasks by`}
+                              size="xs"
+                              variant="ghost"
+                              className="w-auto min-w-0"
+                            >
+                              <SelectValue>
+                                {gt`Order: ${{
+                                  label: m(
+                                    TASK_SORT_OPTIONS.find((o) => o.key === sortKey)?.label ??
+                                      TASK_SORT_OPTIONS[0]!.label,
+                                  ),
+                                }}`}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectPopup align="start" alignItemWithTrigger={false}>
+                              {TASK_SORT_OPTIONS.map((opt) => (
+                                <SelectItem key={opt.key} value={opt.key}>
+                                  {m(opt.label)}
+                                </SelectItem>
+                              ))}
+                            </SelectPopup>
+                          </Select>
+                          {sortKey !== "smart" ? (
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              onClick={() => setSortDir((d) => (d === "desc" ? "asc" : "desc"))}
+                              aria-label={gt`Toggle sort direction`}
+                              title={sortDir === "desc" ? gt`Descending` : gt`Ascending`}
+                            >
+                              <ArrowDownUpIcon className="size-3" />
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          size="xs"
+                          variant={showConflicts ? "secondary" : "ghost"}
+                          onClick={() => setShowConflicts((prev) => !prev)}
+                          title={gt`Always show parallel conflict links (hovering any task always reveals its conflicts)`}
+                        >
+                          <AlertTriangleIcon className="size-3 text-warning" />
+                          <T>Conflicts</T>
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant={fitsBudgetOnly ? "secondary" : "ghost"}
+                          onClick={() => setFitsBudgetOnly((prev) => !prev)}
+                          title={gt`Only show tasks that fit your current PC budget`}
+                        >
+                          <CpuIcon className="size-3" />
+                          <T>Fits budget</T>
+                        </Button>
+                        {activeProject && activeDoc ? (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => syncDecisionsToPm(activeProject, activeDoc)}
+                          >
+                            <BotIcon className="size-3" />
+                            <T>Sync PM</T>
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {/* Contextual Batch Selection Action Bar (only shown when tasks are checked) */}
+                    {totalSelectedCount > 0 ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/[0.05] px-3 py-1.5 text-xs">
+                        <span className="font-medium text-foreground tabular-nums">
+                          <T>
+                            <Var>{totalSelectedCount}</Var> selected
+                          </T>
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {totalApproving > 0 ? (
+                            <Button
+                              size="xs"
+                              disabled={saving}
+                              onClick={async () => {
+                                for (const bucket of chosenByProject) {
+                                  if (bucket.approving.length > 0) {
+                                    await decideStarts(bucket.project, bucket.approving, true);
+                                  }
+                                }
+                              }}
+                            >
+                              <T>
+                                Queue <Var>{totalApproving}</Var> selected
+                              </T>
+                            </Button>
+                          ) : null}
+                          {totalRevoking > 0 ? (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={saving}
+                              onClick={async () => {
+                                for (const bucket of chosenByProject) {
+                                  if (bucket.revoking.length > 0) {
+                                    await decideStarts(bucket.project, bucket.revoking, false);
+                                  }
+                                }
+                              }}
+                            >
+                              <T>
+                                Remove <Var>{totalRevoking}</Var> from queue
+                              </T>
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => setSelectedTasks(new Set())}
+                          >
+                            <T>Clear</T>
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {/* Subtle Review Inbox Notice (only when items await sign-off) */}
+                    {inboxEntries.length > 0 ? (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/30 px-3 py-1.5 text-xs">
+                        <span className="flex items-center gap-1.5 text-muted-foreground">
+                          <InboxIcon className="size-3.5 text-warning" />
+                          <T>
+                            <Var>{inboxEntries.length}</Var> item(s) waiting in Review Inbox
+                          </T>
+                        </span>
+                        <Button size="xs" variant="ghost" onClick={() => setView("inbox")}>
+                          <T>Open Inbox →</T>
+                        </Button>
+                      </div>
+                    ) : null}
+
+                    {/* Subtle Legend & Interaction Hint */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-4xs text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            aria-hidden
+                            className="inline-block h-0.5 w-4 rounded bg-muted-foreground/60"
+                          />
+                          <T>Depends on</T>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            aria-hidden
+                            className="inline-block h-0.5 w-4 border-t-2 border-dashed border-info"
+                          />
+                          <T>Active upstream</T>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            aria-hidden
+                            className="inline-block h-0.5 w-4 border-t-2 border-dashed border-warning"
+                          />
+                          <T>Parallel conflict</T>
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="hidden sm:inline">
+                          <T>
+                            Hover any task to trace dependencies &amp; conflicts · Click to edit
+                          </T>
+                        </span>
+                        {activeDoc && (activeDoc.vision || activeDoc.lastAuditNote) ? (
+                          <details className="relative">
+                            <summary className="cursor-pointer hover:text-foreground">
+                              <T>Project notes</T>
+                            </summary>
+                            <div className="mt-1 max-w-md space-y-1 rounded-lg border border-border bg-popover p-2.5 text-3xs text-popover-foreground shadow-md">
+                              {activeDoc.vision ? <p>{activeDoc.vision}</p> : null}
+                              {activeDoc.lastAuditNote ? (
+                                <p className="text-muted-foreground">{activeDoc.lastAuditNote}</p>
+                              ) : null}
+                            </div>
+                          </details>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {/* Consolidated Interactive Dependency Task Map */}
+                    <TaskDependencyMap
+                      projects={visibleProjects}
+                      docsByProject={docsByProject}
+                      matchesFilter={matchesTaskFilter}
+                      axis={mapAxis}
+                      sortKey={sortKey}
+                      sortDir={sortDir}
+                      showConflicts={showConflicts}
+                      selectedInspectorKey={
+                        inspectorRef ? `${inspectorRef.projectKey}:${inspectorRef.taskId}` : null
+                      }
+                      selectedTasks={selectedTasks}
+                      busyTasks={busy}
+                      now={now}
+                      saving={saving}
+                      launching={launchingId !== null}
+                      paceDeltaMap={paceDeltaMap}
+                      hasLivePace={hasLivePace}
+                      paceOnly={queuePrefs.paceOnly}
+                      preferredModel={queuePrefs.preferredModel}
+                      onSelectTask={openTaskInspector}
+                      onToggleCheck={(checkKey) =>
+                        setSelectedTasks((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(checkKey)) next.delete(checkKey);
+                          else next.add(checkKey);
+                          return next;
+                        })
+                      }
+                      onDecideStart={(project, task, approve) =>
+                        void decideStarts(project, [task], approve)
+                      }
+                      onQuickQueueLane={(project, tasks) => void decideStarts(project, tasks, true)}
+                      onAskPmCategory={(project, category) => {
+                        setSelectedProjectKey(projectKeyOf(project));
+                        setShowPmPane(true);
+                        setPendingPmPrompt(
+                          `Review the "${category}" category in ${project.title}'s ROADMAP.json: check dependencies, split any large items into smaller tasks, and flag open design choices in decisions[].`,
+                        );
+                      }}
+                      onSyncToPm={syncDecisionsToPm}
+                    />
+                  </>
+                ) : null}
               </div>
             </WorkspacePageContainer>
           </ScrollArea>
@@ -2157,6 +2281,7 @@ export function RoadmapPage() {
                 settings: pcSettings,
               }}
               pendingPrompt={pendingPmPrompt}
+              availableModels={availableModelsInfo.models}
               onClearPendingPrompt={() => setPendingPmPrompt(null)}
               onSyncRoadmaps={() => setSyncTick((t) => t + 1)}
             />
@@ -2183,6 +2308,7 @@ export function RoadmapPage() {
         }
         admissionReason={inspectedAdmission?.reason ?? null}
         quotaMap={quotaMap}
+        availableModels={availableModelsInfo.models}
         onJumpToTask={openTaskInspector}
         onChangeTask={(fn) =>
           inspectedEntry

@@ -1,4 +1,4 @@
-import { openDecisions } from "@t3tools/shared/roadmap";
+import { NO_VERIFIER, openDecisions } from "@t3tools/shared/roadmap";
 import { replacePm, visibleChats } from "./pmVisibility";
 import { describe, expect, it } from "vite-plus/test";
 import type { ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
@@ -7,6 +7,7 @@ import {
   autoStartIssue,
   buildPlaytestIngestPrompt,
   buildPmRolePrompt,
+  buildStarterRoadmapPrompt,
   buildTaskKickoffPrompt,
   countDocumentTasks,
   createEmptyRoadmapDocument,
@@ -15,6 +16,7 @@ import {
   orderQueueEntries,
   quickActionInstruction,
   reorderQueueList,
+  resolveAvailableModels,
   sortRoadmapTasks,
   withDecisionAnswer,
   withTaskSettings,
@@ -30,34 +32,34 @@ describe("roadmapDashboard.logic", () => {
   it("parses and round-trips ROADMAP.json documents with milestones, goals, and tasks", () => {
     const raw = JSON.stringify({
       version: 1,
-      projectName: "Touge Brawl",
-      vision: "Stylized downhill touge roguelike.",
+      projectName: "Acme Web",
+      vision: "Fast, accessible project workspace.",
       updatedAt: "2026-12-13T17:00:00.000Z",
-      lastAuditNote: "Kestrel running on Astra.",
+      lastAuditNote: "Auth module running on Astra.",
       milestones: [
         {
           id: "m1",
-          title: "M1: AAA Hero Cars",
-          goal: "Nail Kestrel and Ronin to AAA standard.",
+          title: "M1: Core Workspace",
+          goal: "Ship auth and billing flows to production.",
           targetDate: "2026-12-20",
           tasks: [
             {
-              id: "TB-01",
-              title: "Kestrel First-Article",
-              summary: "Upgrade Kestrel stance and shaders.",
-              acceptance: ["0 build errors", "Smoke PNGs pass"],
-              ownedPaths: ["Assets/Scripts/Presentation/Car/"],
+              id: "AW-01",
+              title: "Auth Session Refresh",
+              summary: "Upgrade session refresh and token rotation.",
+              acceptance: ["0 build errors", "Smoke tests pass"],
+              ownedPaths: ["src/auth/"],
               model: "astra",
               verifier: "claude-opus",
               estimatedQuotaPercent: 12,
               status: "in-progress",
             },
             {
-              id: "TB-02",
-              title: "Ronin Drift-Spec",
-              summary: "Apply Kestrel standard to Ronin.",
-              acceptance: ["Sockets flush"],
-              ownedPaths: ["Assets/Scripts/Presentation/Car/Bodies/"],
+              id: "AW-02",
+              title: "Billing Webhook Handler",
+              summary: "Apply retry logic to billing webhooks.",
+              acceptance: ["Idempotent retries"],
+              ownedPaths: ["src/billing/webhooks/"],
               model: "astra",
               verifier: "gemini",
               estimatedQuotaPercent: 10,
@@ -70,29 +72,29 @@ describe("roadmapDashboard.logic", () => {
 
     const doc = parseRoadmapDocument(raw, "Fallback");
     expect(doc).not.toBeNull();
-    expect(doc?.projectName).toBe("Touge Brawl");
+    expect(doc?.projectName).toBe("Acme Web");
     expect(doc?.milestones).toHaveLength(1);
     expect(countDocumentTasks(doc!)).toEqual({ total: 2, todo: 1, inProgress: 1, done: 0 });
-    expect(nextTaskIdForDocument(doc!)).toBe("TB-03");
+    expect(nextTaskIdForDocument(doc!)).toBe("AW-03");
 
     const reparsed = parseRoadmapDocument(serializeRoadmapDocument(doc!), "Fallback");
     expect(reparsed?.milestones[0]?.tasks[0]?.acceptance).toEqual([
       "0 build errors",
-      "Smoke PNGs pass",
+      "Smoke tests pass",
     ]);
   });
 
   it("cycles task statuses and builds kickoff + PM prompts cleanly", () => {
-    const empty = createEmptyRoadmapDocument("SwingClimb");
-    expect(nextTaskIdForDocument(empty)).toBe("SW-01");
+    const empty = createEmptyRoadmapDocument("Sample App");
+    expect(nextTaskIdForDocument(empty)).toBe("SA-01");
 
     const kickoff = buildTaskKickoffPrompt(
       {
-        id: "SC-01",
-        title: "Deterministic PB Ghost Racer",
-        summary: "Record and replay PB runs.",
+        id: "SA-01",
+        title: "Deterministic Replay Engine",
+        summary: "Record and replay user sessions.",
         acceptance: ["Zero perf regressions"],
-        ownedPaths: ["Source/SwingClimb/"],
+        ownedPaths: ["src/replay/"],
         model: "astra",
         effort: "xhigh",
         resourceProfile: "medium",
@@ -100,21 +102,21 @@ describe("roadmapDashboard.logic", () => {
         estimatedQuotaPercent: 12,
         status: "todo",
       },
-      "M6.1: Speedrun Ghosts",
-      "C:\\Users\\jones\\Documents\\SwingClimb",
+      "M2: Session Replay",
+      "C:\\Projects\\SampleApp",
     );
-    expect(kickoff).toContain("Task SC-01: Deterministic PB Ghost Racer");
+    expect(kickoff).toContain("Task SA-01: Deterministic Replay Engine");
     expect(kickoff).toContain("Gemini 4 Neon");
-    expect(kickoff).toContain("C:\\Users\\jones\\Documents\\SwingClimb\\ROADMAP.json");
+    expect(kickoff).toContain("C:\\Projects\\SampleApp\\ROADMAP.json");
 
     const pmPrompt = buildPmRolePrompt({
       isPortfolio: false,
-      projectName: "Gloves",
-      projectPaths: [{ name: "Gloves", workspaceRoot: "C:\\Users\\jones\\Gloves" }],
+      projectName: "SampleApp",
+      projectPaths: [{ name: "SampleApp", workspaceRoot: "C:\\Projects\\SampleApp" }],
       paceSummary: [],
       userInstruction: "Audit recent commits.",
     });
-    expect(pmPrompt).toContain("Project Manager & Audit Agent for Gloves");
+    expect(pmPrompt).toContain("Project Manager & Audit Agent for SampleApp");
     expect(pmPrompt).toContain("t3_thread_launch");
     expect(pmPrompt).toContain("linkedThreadId");
     expect(pmPrompt).toContain("claude-fable");
@@ -185,13 +187,13 @@ describe("PM sidebar preference", () => {
   });
 });
 
-describe("design decisions, playtest ingestion, sorting and pace gate", () => {
+describe("design decisions, session-note ingestion, sorting and pace gate", () => {
   const baseTask: RoadmapTask = {
-    id: "GL-80",
-    title: "Counter hit flash timing",
-    summary: "Tune visual feedback on counter hits.",
+    id: "EX-80",
+    title: "Validation toast timing",
+    summary: "Tune visual feedback on form submission.",
     acceptance: ["Visible at 60 FPS"],
-    ownedPaths: ["Assets/Scripts/Combat/"],
+    ownedPaths: ["src/components/toast/"],
     model: "claude-opus",
     effort: "medium",
     resourceProfile: "light",
@@ -199,13 +201,13 @@ describe("design decisions, playtest ingestion, sorting and pace gate", () => {
     estimatedQuotaPercent: 6,
     status: "todo",
     phase: "queued",
-    category: "feel",
+    category: "ui",
     decisions: [
       {
-        id: "d-flash",
-        question: "What color should counter hit flashes use?",
-        options: ["Amber gold", "Crisp white"],
-        recommendation: "Amber gold",
+        id: "d-toast",
+        question: "What accent color should warning toasts use?",
+        options: ["Amber", "Neutral gray"],
+        recommendation: "Amber",
       },
     ],
   };
@@ -214,24 +216,24 @@ describe("design decisions, playtest ingestion, sorting and pace gate", () => {
     expect(openDecisions(baseTask)).toHaveLength(1);
     expect(autoStartIssue(baseTask)).toContain("design decision");
 
-    const answered = withDecisionAnswer(baseTask, "d-flash", "Amber gold, 80ms fade", 12345);
+    const answered = withDecisionAnswer(baseTask, "d-toast", "Amber, 80ms fade", 12345);
     expect(openDecisions(answered)).toHaveLength(0);
     expect(autoStartIssue(answered)).toBeNull();
-    expect(buildTaskKickoffPrompt(answered)).toContain("Creative Direction (Owner Decisions):");
-    expect(buildTaskKickoffPrompt(answered)).toContain("Amber gold, 80ms fade");
+    expect(buildTaskKickoffPrompt(answered)).toContain("Owner Decisions:");
+    expect(buildTaskKickoffPrompt(answered)).toContain("Amber, 80ms fade");
   });
 
-  it("builds playtest voice-note and voice-discussion prompts", () => {
-    const playtest = buildPlaytestIngestPrompt({
-      projectName: "Gloves",
-      notes: "Slip feels slightly tight on hooks",
+  it("builds session-note and voice-discussion prompts", () => {
+    const notes = buildPlaytestIngestPrompt({
+      projectName: "SampleApp",
+      notes: "Validation banner flickers slightly on submit",
       autoApproveUnambiguous: true,
     });
-    expect(playtest).toContain("source: 'playtest'");
-    expect(playtest).toContain("decisions[]");
-    expect(playtest).toContain("Slip feels slightly tight on hooks");
+    expect(notes).toContain("source: 'playtest'");
+    expect(notes).toContain("decisions[]");
+    expect(notes).toContain("Validation banner flickers slightly on submit");
 
-    const discuss = quickActionInstruction("discuss", "Gloves");
+    const discuss = quickActionInstruction("discuss", "SampleApp");
     expect(discuss).toContain("voice dictation");
     expect(discuss).toContain("decisions[]");
   });
@@ -241,21 +243,21 @@ describe("design decisions, playtest ingestion, sorting and pace gate", () => {
     const { category: _dropCategory, ...uncategorizedTask } = plainTask;
     const a: RoadmapTask = {
       ...plainTask,
-      id: "GL-02",
+      id: "EX-02",
       model: "astra",
       estimatedQuotaPercent: 14,
       priority: 0,
     };
     const b: RoadmapTask = {
       ...plainTask,
-      id: "GL-10",
+      id: "EX-10",
       model: "gemini",
       estimatedQuotaPercent: 4,
       priority: 2,
     };
     const c: RoadmapTask = {
       ...baseTask,
-      id: "GL-05",
+      id: "EX-05",
       model: "claude-opus",
       estimatedQuotaPercent: 8,
       priority: 1,
@@ -268,23 +270,23 @@ describe("design decisions, playtest ingestion, sorting and pace gate", () => {
 
     // Smart surfaces open decisions first (c), then high priority (b), then remaining (a).
     expect(sortRoadmapTasks([a, b, c], "smart", "desc", paceDelta).map((t) => t.id)).toEqual([
-      "GL-05",
-      "GL-10",
-      "GL-02",
+      "EX-05",
+      "EX-10",
+      "EX-02",
     ]);
     // Pace surplus desc puts astra (+18) -> claude-opus (+7) -> gemini (-5).
     expect(sortRoadmapTasks([a, b, c], "pace", "desc", paceDelta).map((t) => t.id)).toEqual([
-      "GL-02",
-      "GL-05",
-      "GL-10",
+      "EX-02",
+      "EX-05",
+      "EX-10",
     ]);
     // Quota asc puts 4% -> 8% -> 14%.
     expect(sortRoadmapTasks([a, b, c], "quota", "asc", paceDelta).map((t) => t.id)).toEqual([
-      "GL-10",
-      "GL-05",
-      "GL-02",
+      "EX-10",
+      "EX-05",
+      "EX-02",
     ]);
-    expect(inferTaskCategory(uncategorizedTask, "M1: Core Combat Feel")).toBe("core-combat");
+    expect(inferTaskCategory(uncategorizedTask, "M1: Core Auth Flow")).toBe("core-auth");
   });
 
   it("orders queue entries matching server dispatch order, reorders lists, and updates prompts/settings cleanly", () => {
@@ -293,21 +295,21 @@ describe("design decisions, playtest ingestion, sorting and pace gate", () => {
     const expiresAt = "2026-12-18T12:00:00.000Z";
     const t1: RoadmapTask = {
       ...plainTask,
-      id: "TB-01",
+      id: "AW-01",
       model: "astra",
       priority: 0,
       startApproval: { token: "11111111-1111-1111-1111-111111111111", expiresAt },
     };
     const t2: RoadmapTask = {
       ...plainTask,
-      id: "TB-02",
+      id: "AW-02",
       model: "gemini",
       priority: 2,
       startApproval: { token: "22222222-2222-2222-2222-222222222222", expiresAt },
     };
     const t3: RoadmapTask = {
       ...plainTask,
-      id: "TB-03",
+      id: "AW-03",
       model: "astra",
       priority: -1,
       queueOrder: 1,
@@ -319,8 +321,8 @@ describe("design decisions, playtest ingestion, sorting and pace gate", () => {
       preferredModel: "auto",
       now,
     });
-    // Manual queueOrder (TB-03) runs first, then highest priority (TB-02), then TB-01.
-    expect(ordered.map((e) => e.task.id)).toEqual(["TB-03", "TB-02", "TB-01"]);
+    // Manual queueOrder (AW-03) runs first, then highest priority (AW-02), then AW-01.
+    expect(ordered.map((e) => e.task.id)).toEqual(["AW-03", "AW-02", "AW-01"]);
 
     expect(reorderQueueList(["a", "b", "c"], 2, 0)).toEqual(["c", "a", "b"]);
     expect(reorderQueueList(["a", "b", "c"], 0, 2)).toEqual(["b", "c", "a"]);
@@ -331,7 +333,7 @@ describe("design decisions, playtest ingestion, sorting and pace gate", () => {
         prompt: "Custom worker prompt",
         priority: 2,
         acceptance: ["Passes smoke test", "Zero warnings"],
-        ownedPaths: ["Assets/Scripts/"],
+        ownedPaths: ["src/core/"],
       },
       now,
       "99999999-9999-9999-9999-999999999999",
@@ -339,8 +341,152 @@ describe("design decisions, playtest ingestion, sorting and pace gate", () => {
     expect(edited.prompt).toBe("Custom worker prompt");
     expect(edited.priority).toBe(2);
     expect(edited.acceptance).toEqual(["Passes smoke test", "Zero warnings"]);
-    expect(edited.ownedPaths).toEqual(["Assets/Scripts/"]);
+    expect(edited.ownedPaths).toEqual(["src/core/"]);
     expect(edited.startApproval?.token).toBe("99999999-9999-9999-9999-999999999999");
     expect(edited.startApproval?.expiresAt).toBe(expiresAt);
+  });
+
+  it("supports single-provider filtering, optional verifier/ownedPaths, and starter roadmap prompt", () => {
+    const singleClaude = resolveAvailableModels(
+      new Map([
+        [
+          "desktop",
+          {
+            serverConfig: {
+              providers: [
+                {
+                  instanceId: "claudeAgent",
+                  driver: "claudeAgent",
+                  enabled: true,
+                  installed: true,
+                },
+                { instanceId: "codex", driver: "codex", enabled: false, installed: true },
+                {
+                  instanceId: "antigravity",
+                  driver: "antigravity",
+                  enabled: true,
+                  installed: false,
+                },
+              ],
+            },
+          },
+        ],
+      ]),
+    );
+    expect(singleClaude.hasMultipleProviders).toBe(false);
+    expect(singleClaude.models).toEqual(["claude-fable", "claude-opus", "claude-sonnet"]);
+    expect(singleClaude.defaultModel).toBe("claude-fable");
+    expect(singleClaude.defaultVerifierFor("claude-fable")).toBe("claude-opus");
+
+    const singleCodex = resolveAvailableModels(
+      new Map([
+        [
+          "desktop",
+          {
+            serverConfig: {
+              providers: [{ instanceId: "codex", driver: "codex", enabled: true, installed: true }],
+            },
+          },
+        ],
+      ]),
+    );
+    expect(singleCodex.hasMultipleProviders).toBe(false);
+    expect(singleCodex.models).toEqual(["astra"]);
+    expect(singleCodex.defaultVerifierFor("astra")).toBe("astra");
+
+    const multi = resolveAvailableModels(
+      new Map([
+        [
+          "desktop",
+          {
+            serverConfig: {
+              providers: [
+                { instanceId: "codex", driver: "codex", enabled: true, installed: true },
+                {
+                  instanceId: "antigravity",
+                  driver: "antigravity",
+                  enabled: true,
+                  installed: true,
+                },
+              ],
+            },
+          },
+        ],
+      ]),
+    );
+    expect(multi.hasMultipleProviders).toBe(true);
+    expect(multi.defaultModel).toBe("astra");
+    expect(multi.defaultVerifierFor("astra")).toBe("gemini");
+
+    const { decisions: _drop, ...plain } = baseTask;
+    const pathlessSameProvider: RoadmapTask = {
+      ...plain,
+      ownedPaths: [],
+      model: "astra",
+      verifier: "astra",
+    };
+    const selfChecked: RoadmapTask = {
+      ...plain,
+      ownedPaths: [],
+      model: "astra",
+      verifier: NO_VERIFIER,
+    };
+    expect(autoStartIssue(pathlessSameProvider)).toBeNull();
+    expect(autoStartIssue(selfChecked)).toBeNull();
+    expect(autoStartIssue(pathlessSameProvider, { requireOwnedPaths: true })).toContain(
+      "owned paths",
+    );
+    expect(
+      autoStartIssue(
+        { ...pathlessSameProvider, ownedPaths: ["src/"] },
+        { requireCrossProviderVerifier: true },
+      ),
+    ).not.toBeNull();
+
+    const now = Date.parse("2026-12-18T12:00:00.000Z");
+    // Switching worker model swaps verifier to another provider when multiple providers exist.
+    const swapped = withTaskSettings(
+      { ...plain, model: "astra", verifier: "gemini" },
+      { model: "gemini" },
+      now,
+      "tok-1",
+      multi.models,
+    );
+    expect(swapped.verifier).toBe("astra");
+
+    // Explicit same-provider or NO_VERIFIER is honored, and ownedPaths can be cleared.
+    const explicitSame = withTaskSettings(
+      { ...plain, model: "astra", verifier: "gemini" },
+      { verifier: "astra", ownedPaths: [] },
+      now,
+      "tok-2",
+      multi.models,
+    );
+    expect(explicitSame.verifier).toBe("astra");
+    expect(explicitSame.ownedPaths).toEqual([]);
+
+    const explicitNone = withTaskSettings(
+      { ...plain, model: "astra", verifier: "gemini" },
+      { verifier: NO_VERIFIER },
+      now,
+      "tok-3",
+      multi.models,
+    );
+    expect(explicitNone.verifier).toBe(NO_VERIFIER);
+
+    // Switching model does not override an explicit NO_VERIFIER.
+    const stillNone = withTaskSettings(
+      explicitNone,
+      { model: "gemini" },
+      now,
+      "tok-4",
+      multi.models,
+    );
+    expect(stillNone.verifier).toBe(NO_VERIFIER);
+
+    // Starter roadmap prompt mentions the project and ROADMAP.json.
+    const starter = buildStarterRoadmapPrompt("SampleApp");
+    expect(starter).toContain("SampleApp");
+    expect(starter).toContain("ROADMAP.json");
   });
 });

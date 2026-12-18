@@ -13,8 +13,8 @@ import {
   CircleDotIcon,
   CircleIcon,
   CompassIcon,
-  Gamepad2Icon,
   GitBranchIcon,
+  NotebookPenIcon,
   XIcon,
   ZapIcon,
 } from "lucide-react";
@@ -319,9 +319,9 @@ function MapTaskNode({
             {task.id}
           </span>
           {task.source === "playtest" ? (
-            <Gamepad2Icon
+            <NotebookPenIcon
               className="size-3 shrink-0 text-primary"
-              aria-label={gt`From playtest notes`}
+              aria-label={gt`From session notes`}
             />
           ) : null}
         </div>

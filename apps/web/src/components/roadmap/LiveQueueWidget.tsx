@@ -1,5 +1,5 @@
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { holdReason, phaseOf } from "@t3tools/shared/roadmap";
+import { NO_VERIFIER, holdReason, phaseOf } from "@t3tools/shared/roadmap";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
@@ -44,10 +44,12 @@ import {
   formatPriority,
   isModelAbovePaceTarget,
   isRoadmapModelKey,
+  isRoadmapVerifierKey,
   orderQueueEntries,
   reorderQueueList,
   type ProjectRoadmapDocument,
   type RoadmapMilestone,
+  type RoadmapModelKey,
   type RoadmapQueuePreferences,
   type RoadmapTask,
   type TriageDecision,
@@ -96,6 +98,7 @@ function CompactQueueRow({
   queuePaused,
   saving,
   launching,
+  availableModels,
   dragging,
   dragOver,
   onDragStart,
@@ -116,6 +119,7 @@ function CompactQueueRow({
   readonly queuePaused: boolean;
   readonly saving: boolean;
   readonly launching: boolean;
+  readonly availableModels: readonly RoadmapModelKey[];
   readonly dragging: boolean;
   readonly dragOver: boolean;
   readonly onDragStart: () => void;
@@ -132,6 +136,9 @@ function CompactQueueRow({
   const m = useMessages();
   const { task } = entry;
   const spec = ROADMAP_MODELS[task.model];
+  const workerOptions = availableModels.includes(task.model)
+    ? availableModels
+    : [task.model, ...availableModels];
   const currentPriority = Math.max(-2, Math.min(2, Math.round(task.priority ?? 0)));
   const originalPrompt = task.summary || task.title;
   const savedPrompt = task.prompt || originalPrompt;
@@ -250,7 +257,7 @@ function CompactQueueRow({
             </SelectValue>
           </SelectTrigger>
           <SelectPopup align="end" alignItemWithTrigger={false}>
-            {ROADMAP_MODEL_ORDER.map((k) => (
+            {workerOptions.map((k) => (
               <SelectItem key={k} value={k}>
                 {m(ROADMAP_MODELS[k].label)}
               </SelectItem>
@@ -365,6 +372,7 @@ function ExpandedQueueCard({
   queuePaused,
   saving,
   launching,
+  availableModels,
   dragging,
   dragOver,
   onDragStart,
@@ -390,6 +398,7 @@ function ExpandedQueueCard({
   readonly queuePaused: boolean;
   readonly saving: boolean;
   readonly launching: boolean;
+  readonly availableModels: readonly RoadmapModelKey[];
   readonly dragging: boolean;
   readonly dragOver: boolean;
   readonly onDragStart: () => void;
@@ -410,6 +419,16 @@ function ExpandedQueueCard({
   const m = useMessages();
   const { project, milestone, task } = entry;
   const spec = ROADMAP_MODELS[task.model];
+  const workerOptions = availableModels.includes(task.model)
+    ? availableModels
+    : [task.model, ...availableModels];
+  const reviewerOptions: readonly RoadmapModelKey[] = [
+    ...availableModels.filter((k) => ROADMAP_MODELS[k].instanceId !== spec.instanceId),
+    ...availableModels.filter((k) => ROADMAP_MODELS[k].instanceId === spec.instanceId),
+    ...(task.verifier !== NO_VERIFIER && !availableModels.includes(task.verifier)
+      ? [task.verifier]
+      : []),
+  ];
   const currentPriority = Math.round(task.priority ?? 0);
   const originalPrompt = task.summary || task.title;
   const savedPrompt = task.prompt || originalPrompt;
@@ -457,7 +476,7 @@ function ExpandedQueueCard({
     const patch: RunSettings = {
       prompt: editor.prompt.trim(),
       ...(acceptanceChanged && nextAcceptance.length > 0 ? { acceptance: nextAcceptance } : {}),
-      ...(pathsChanged && nextPaths.length > 0 ? { ownedPaths: nextPaths } : {}),
+      ...(pathsChanged ? { ownedPaths: nextPaths } : {}),
     };
     if (await onUpdateSettings(patch)) {
       setEditor(null);
@@ -663,7 +682,7 @@ function ExpandedQueueCard({
               <SelectValue>{modelLabel(task.model)}</SelectValue>
             </SelectTrigger>
             <SelectPopup align="start" alignItemWithTrigger={false}>
-              {ROADMAP_MODEL_ORDER.map((k) => (
+              {workerOptions.map((k) => (
                 <SelectItem key={k} value={k}>
                   {m(ROADMAP_MODELS[k].label)}
                 </SelectItem>
@@ -738,7 +757,7 @@ function ExpandedQueueCard({
             disabled={pending}
             value={task.verifier}
             onValueChange={(value) => {
-              if (isRoadmapModelKey(value)) {
+              if (isRoadmapVerifierKey(value)) {
                 void onUpdateSettings({ verifier: value });
               }
             }}
@@ -750,15 +769,20 @@ function ExpandedQueueCard({
               className="w-auto min-w-0"
             >
               <SelectValue>
-                <T>
-                  Review · <Var>{m(ROADMAP_MODELS[task.verifier].shortLabel)}</Var>
-                </T>
+                {task.verifier === NO_VERIFIER ? (
+                  <T>Review · Self</T>
+                ) : (
+                  <T>
+                    Review · <Var>{m(ROADMAP_MODELS[task.verifier].shortLabel)}</Var>
+                  </T>
+                )}
               </SelectValue>
             </SelectTrigger>
             <SelectPopup align="start" alignItemWithTrigger={false}>
-              {ROADMAP_MODEL_ORDER.filter(
-                (k) => ROADMAP_MODELS[k].instanceId !== spec.instanceId,
-              ).map((k) => (
+              <SelectItem value={NO_VERIFIER}>
+                <T>No separate review (self-check)</T>
+              </SelectItem>
+              {reviewerOptions.map((k) => (
                 <SelectItem key={k} value={k}>
                   {m(ROADMAP_MODELS[k].label)}
                 </SelectItem>
@@ -993,6 +1017,8 @@ export function LiveQueueWidget({
   runningUsage,
   paceDeltaMap,
   hasLivePace,
+  availableModels,
+  hasMultipleProviders = true,
   smartQueueCount,
   onSmartAutoQueue,
   onTogglePaused,
@@ -1029,6 +1055,8 @@ export function LiveQueueWidget({
   readonly runningUsage: ResourceCost;
   readonly paceDeltaMap: Readonly<Record<string, number>>;
   readonly hasLivePace: boolean;
+  readonly availableModels?: readonly RoadmapModelKey[];
+  readonly hasMultipleProviders?: boolean;
   readonly smartQueueCount: number;
   readonly onSmartAutoQueue: (() => void) | null;
   readonly onTogglePaused: (nextPaused: boolean) => Promise<void>;
@@ -1064,6 +1092,8 @@ export function LiveQueueWidget({
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
+  const modelPool =
+    availableModels && availableModels.length > 0 ? availableModels : ROADMAP_MODEL_ORDER;
 
   const [dragState, setDragState] = useState<{
     readonly bucket: "active" | "staged";
@@ -1306,6 +1336,7 @@ export function LiveQueueWidget({
                   queuePaused={queuePrefs.paused}
                   saving={saving}
                   launching={launching}
+                  availableModels={modelPool}
                   dragging={dragState?.bucket === "active" && dragState.fromIndex === index}
                   dragOver={dragOver?.bucket === "active" && dragOver.index === index}
                   onDragStart={() => setDragState({ bucket: "active", fromIndex: index })}
@@ -1385,40 +1416,42 @@ export function LiveQueueWidget({
               />
               <T>Above pace</T>
             </label>
-            <Select
-              disabled={saving}
-              value={queuePrefs.preferredModel}
-              onValueChange={(value) => {
-                if (value === "auto" || isRoadmapModelKey(value)) {
-                  onUpdateQueuePrefs((prev) => ({ ...prev, preferredModel: value }));
-                }
-              }}
-            >
-              <SelectTrigger
-                aria-label={gt`Preferred burn-down model`}
-                size="xs"
-                variant="ghost"
-                className="w-auto min-w-0"
+            {hasMultipleProviders ? (
+              <Select
+                disabled={saving}
+                value={queuePrefs.preferredModel}
+                onValueChange={(value) => {
+                  if (value === "auto" || isRoadmapModelKey(value)) {
+                    onUpdateQueuePrefs((prev) => ({ ...prev, preferredModel: value }));
+                  }
+                }}
               >
-                <SelectValue>
-                  {queuePrefs.preferredModel === "auto"
-                    ? gt`Target: Auto`
-                    : gt`Target: ${{ model: m(ROADMAP_MODELS[queuePrefs.preferredModel].shortLabel) }}`}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                <SelectItem value="auto">{gt`Auto (Highest surplus)`}</SelectItem>
-                {ROADMAP_MODEL_ORDER.map((k) => {
-                  const d = Math.round(paceDeltaMap[k] ?? 0);
-                  return (
-                    <SelectItem key={k} value={k}>
-                      {m(ROADMAP_MODELS[k].label)}
-                      {hasLivePace ? ` (${d >= 0 ? "+" : ""}${d}%)` : ""}
-                    </SelectItem>
-                  );
-                })}
-              </SelectPopup>
-            </Select>
+                <SelectTrigger
+                  aria-label={gt`Preferred burn-down model`}
+                  size="xs"
+                  variant="ghost"
+                  className="w-auto min-w-0"
+                >
+                  <SelectValue>
+                    {queuePrefs.preferredModel === "auto"
+                      ? gt`Target: Auto`
+                      : gt`Target: ${{ model: m(ROADMAP_MODELS[queuePrefs.preferredModel].shortLabel) }}`}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  <SelectItem value="auto">{gt`Auto (Highest surplus)`}</SelectItem>
+                  {modelPool.map((k) => {
+                    const d = Math.round(paceDeltaMap[k] ?? 0);
+                    return (
+                      <SelectItem key={k} value={k}>
+                        {m(ROADMAP_MODELS[k].label)}
+                        {hasLivePace ? ` (${d >= 0 ? "+" : ""}${d}%)` : ""}
+                      </SelectItem>
+                    );
+                  })}
+                </SelectPopup>
+              </Select>
+            ) : null}
           </div>
 
           <div className="flex items-center gap-1">
@@ -1555,40 +1588,42 @@ export function LiveQueueWidget({
             <T>Above pace only</T>
           </label>
 
-          <Select
-            disabled={saving}
-            value={queuePrefs.preferredModel}
-            onValueChange={(value) => {
-              if (value === "auto" || isRoadmapModelKey(value)) {
-                onUpdateQueuePrefs((prev) => ({ ...prev, preferredModel: value }));
-              }
-            }}
-          >
-            <SelectTrigger
-              aria-label={gt`Preferred burn-down model`}
-              size="xs"
-              variant="ghost"
-              className="w-auto min-w-0"
+          {hasMultipleProviders ? (
+            <Select
+              disabled={saving}
+              value={queuePrefs.preferredModel}
+              onValueChange={(value) => {
+                if (value === "auto" || isRoadmapModelKey(value)) {
+                  onUpdateQueuePrefs((prev) => ({ ...prev, preferredModel: value }));
+                }
+              }}
             >
-              <SelectValue>
-                {queuePrefs.preferredModel === "auto"
-                  ? gt`Target: Auto`
-                  : gt`Target: ${{ model: m(ROADMAP_MODELS[queuePrefs.preferredModel].shortLabel) }}`}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectPopup align="start" alignItemWithTrigger={false}>
-              <SelectItem value="auto">{gt`Auto (Highest surplus)`}</SelectItem>
-              {ROADMAP_MODEL_ORDER.map((k) => {
-                const d = Math.round(paceDeltaMap[k] ?? 0);
-                return (
-                  <SelectItem key={k} value={k}>
-                    {m(ROADMAP_MODELS[k].label)}
-                    {hasLivePace ? ` (${d >= 0 ? "+" : ""}${d}%)` : ""}
-                  </SelectItem>
-                );
-              })}
-            </SelectPopup>
-          </Select>
+              <SelectTrigger
+                aria-label={gt`Preferred burn-down model`}
+                size="xs"
+                variant="ghost"
+                className="w-auto min-w-0"
+              >
+                <SelectValue>
+                  {queuePrefs.preferredModel === "auto"
+                    ? gt`Target: Auto`
+                    : gt`Target: ${{ model: m(ROADMAP_MODELS[queuePrefs.preferredModel].shortLabel) }}`}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="start" alignItemWithTrigger={false}>
+                <SelectItem value="auto">{gt`Auto (Highest surplus)`}</SelectItem>
+                {modelPool.map((k) => {
+                  const d = Math.round(paceDeltaMap[k] ?? 0);
+                  return (
+                    <SelectItem key={k} value={k}>
+                      {m(ROADMAP_MODELS[k].label)}
+                      {hasLivePace ? ` (${d >= 0 ? "+" : ""}${d}%)` : ""}
+                    </SelectItem>
+                  );
+                })}
+              </SelectPopup>
+            </Select>
+          ) : null}
 
           <div className="flex items-center gap-1.5">
             <CpuIcon className="size-3.5 text-muted-foreground" />
@@ -1700,6 +1735,7 @@ export function LiveQueueWidget({
                 queuePaused={queuePrefs.paused}
                 saving={saving}
                 launching={launching}
+                availableModels={modelPool}
                 dragging={dragState?.bucket === "active" && dragState.fromIndex === index}
                 dragOver={dragOver?.bucket === "active" && dragOver.index === index}
                 onDragStart={() => setDragState({ bucket: "active", fromIndex: index })}
@@ -1785,6 +1821,7 @@ export function LiveQueueWidget({
                 queuePaused={queuePrefs.paused}
                 saving={saving}
                 launching={launching}
+                availableModels={modelPool}
                 dragging={dragState?.bucket === "staged" && dragState.fromIndex === index}
                 dragOver={dragOver?.bucket === "staged" && dragOver.index === index}
                 onDragStart={() => setDragState({ bucket: "staged", fromIndex: index })}

@@ -22,7 +22,7 @@ function makeTask(overrides: Partial<RoadmapTask> & { id: string }): RoadmapTask
     estimatedQuotaPercent: 8,
     status: "todo",
     phase: "queued",
-    category: "combat",
+    category: "core",
     ...overrides,
   };
 }
@@ -65,23 +65,23 @@ describe("taskDependencyGraph.logic", () => {
   });
 
   it("traces transitive upstream/downstream chains and direct conflict links", () => {
-    const tDone = makeTask({ id: "GL-85", status: "done", phase: "done" });
-    const t82 = makeTask({ id: "GL-82", category: "combat" });
-    const t83 = makeTask({ id: "GL-83", category: "combat", dependsOn: ["GL-82"] });
+    const tDone = makeTask({ id: "EX-85", status: "done", phase: "done" });
+    const t82 = makeTask({ id: "EX-82", category: "core" });
+    const t83 = makeTask({ id: "EX-83", category: "core", dependsOn: ["EX-82"] });
     const t97 = makeTask({
-      id: "GL-97",
-      category: "combat",
+      id: "EX-97",
+      category: "core",
       status: "in-progress",
       phase: "running",
-      dependsOn: ["GL-85"],
+      dependsOn: ["EX-85"],
     });
     const t99 = makeTask({
-      id: "GL-99",
-      category: "combat",
-      dependsOn: ["GL-83", "GL-97"],
-      conflicts: ["GL-91"],
+      id: "EX-99",
+      category: "core",
+      dependsOn: ["EX-83", "EX-97"],
+      conflicts: ["EX-91"],
     });
-    const t91 = makeTask({ id: "GL-91", category: "feel" });
+    const t91 = makeTask({ id: "EX-91", category: "ui" });
 
     const milestone: RoadmapMilestone = {
       id: "m1",
@@ -90,7 +90,7 @@ describe("taskDependencyGraph.logic", () => {
       tasks: [tDone, t82, t83, t97, t99, t91],
     };
 
-    // Hide completed GL-85 from visible list just like Active filter does.
+    // Hide completed EX-85 from visible list just like Active filter does.
     const visible = [t82, t83, t97, t99, t91].map((task) => ({ task, milestone }));
     const graph = buildProjectDependencyGraph({
       milestones: [milestone],
@@ -107,34 +107,34 @@ describe("taskDependencyGraph.logic", () => {
     });
 
     expect(graph.maxWave).toBe(2);
-    expect(graph.itemById.get("GL-82")?.wave).toBe(0);
-    expect(graph.itemById.get("GL-97")?.wave).toBe(0);
-    expect(graph.itemById.get("GL-83")?.wave).toBe(1);
-    expect(graph.itemById.get("GL-99")?.wave).toBe(2);
-    // GL-85 was satisfied externally.
-    expect(graph.itemById.get("GL-97")?.externalDeps).toEqual([
-      { id: "GL-85", satisfied: true, title: "Task GL-85" },
+    expect(graph.itemById.get("EX-82")?.wave).toBe(0);
+    expect(graph.itemById.get("EX-97")?.wave).toBe(0);
+    expect(graph.itemById.get("EX-83")?.wave).toBe(1);
+    expect(graph.itemById.get("EX-99")?.wave).toBe(2);
+    // EX-85 was satisfied externally.
+    expect(graph.itemById.get("EX-97")?.externalDeps).toEqual([
+      { id: "EX-85", satisfied: true, title: "Task EX-85" },
     ]);
-    // Edge from running GL-97 -> GL-99 is marked active.
+    // Edge from running EX-97 -> EX-99 is marked active.
     expect(
-      graph.dependencyEdges.find((e) => e.fromId === "GL-97" && e.toId === "GL-99")?.state,
+      graph.dependencyEdges.find((e) => e.fromId === "EX-97" && e.toId === "EX-99")?.state,
     ).toBe("active");
-    // Explicit conflict between GL-99 and GL-91 is captured once.
+    // Explicit conflict between EX-99 and EX-91 is captured once.
     expect(graph.conflictEdges).toHaveLength(1);
     expect(graph.conflictEdges[0]).toMatchObject({
-      aId: "GL-91",
-      bId: "GL-99",
+      aId: "EX-91",
+      bId: "EX-99",
       reason: "explicit",
     });
 
-    const hood = computeTaskNeighborhood("GL-83", graph.dependencyEdges, graph.conflictEdges);
-    expect([...hood.upstreamIds]).toEqual(["GL-82"]);
-    expect([...hood.downstreamIds]).toEqual(["GL-99"]);
+    const hood = computeTaskNeighborhood("EX-83", graph.dependencyEdges, graph.conflictEdges);
+    expect([...hood.upstreamIds]).toEqual(["EX-82"]);
+    expect([...hood.downstreamIds]).toEqual(["EX-99"]);
     expect([...hood.conflictIds]).toEqual([]);
 
-    const hood99 = computeTaskNeighborhood("GL-99", graph.dependencyEdges, graph.conflictEdges);
-    expect([...hood99.upstreamIds].toSorted()).toEqual(["GL-82", "GL-83", "GL-97"]);
-    expect([...hood99.conflictIds]).toEqual(["GL-91"]);
+    const hood99 = computeTaskNeighborhood("EX-99", graph.dependencyEdges, graph.conflictEdges);
+    expect([...hood99.upstreamIds].toSorted()).toEqual(["EX-82", "EX-83", "EX-97"]);
+    expect([...hood99.conflictIds]).toEqual(["EX-91"]);
   });
 
   it("detects explicit conflicts, shared locks, and overlapping owned paths without false positives on empty paths", () => {
@@ -149,8 +149,8 @@ describe("taskDependencyGraph.logic", () => {
       sharedLabels: ["audio-bank"],
     });
 
-    const pathA = makeTask({ id: "P-1", ownedPaths: ["Assets/Scripts/Combat/"] });
-    const pathB = makeTask({ id: "P-2", ownedPaths: ["Assets/Scripts/Combat/Hitbox.cs"] });
+    const pathA = makeTask({ id: "P-1", ownedPaths: ["src/core/"] });
+    const pathB = makeTask({ id: "P-2", ownedPaths: ["src/core/parser.ts"] });
     expect(detectTaskConflict(pathA, pathB)?.reason).toBe("path");
   });
 });

@@ -26384,6 +26384,13 @@
     " left)"
   ],
   "d9bb648cc83b5014": "Burndown",
+  "3ab488c49f09d8a9": [
+    "Pace: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "d514bd40a337ba48": [
     "Burn first: ",
     {
@@ -26408,7 +26415,7 @@
       "_gt_1"
     ]
   ],
-  "bc5241ad57940647": "Dictate or type your exact creative direction...",
+  "694320082e9d10e7": "Dictate or type your exact decision...",
   "8ea93270a64cab1d": "Buscar en el contenido del proyecto…",
   "3a69e037cacc240b": [
     "Buscar en el contenido de los archivos de ",
@@ -28667,25 +28674,25 @@
   "a18c97358e11cc26": "Weekends",
   "d46a5c1810ce27f2": "Every day",
   "f498d1dbaa417eae": "Add window",
-  "87a5d5521ae13af3": [
-    "Playtest notes (",
+  "35ac1110e33a277b": [
+    "Session notes (",
     [
       "project"
     ],
     ")"
   ],
-  "6c6213ef835149ef": "Add a timestamped bullet for the next playtest observation",
-  "5856a2e4a82137ae": "Close playtest notes",
-  "e0f7d7c5665e41f3": [
-    "Hit the mic to dictate while playtesting ",
+  "930241bd6827cd29": "Add a timestamped bullet for the next observation",
+  "5be195e48a25ce85": "Close session notes",
+  "d408d0e4f54a4914": [
+    "Hit the mic to dictate while testing ",
     [
       "project"
     ],
-    " — e.g. \"Slip timing still feels 2 frames too tight, camera shake on body shots is great, maybe add a subtle gold flash on counter hits...\""
+    " - e.g. \"Checkout validation message flickers on submit, sidebar collapse feels smooth, maybe add a keyboard shortcut for quick search...\""
   ],
-  "9311e09a7722d511": "Clear playtest notes",
-  "569098d84da677a4": "Playtest Voice Notes",
-  "1378764c9999906d": "Dictate while playing · auto-creates tasks & asks you for creative decisions",
+  "8b272efdbaa62f30": "Clear session notes",
+  "cca71635c9e1cea6": "Session Notes",
+  "2ce5afccc1de175b": "Dictate observations while testing · turn them into tasks & decisions",
   "3f384defd2b1a761": "Timestamp",
   "1f91e96b91371865": [
     "Dictate (",
@@ -28736,9 +28743,9 @@
   "4ee836c6b928997d": "Ctrl+Enter to send",
   "90e14364a3542ba7": "Start PM thread",
   "85af1cbcd6a9f8cb": "Light (non-intrusive)",
-  "fd7ef37907f03528": "Medium (Unity/compile)",
+  "8d40387a57ac9645": "Medium (compile / test)",
   "c317c2b711f28579": "Med Load",
-  "8039addeeb6e4c42": "Heavy (UE/GPU/cook)",
+  "16686e4591fd7d9c": "Heavy (full build / GPU)",
   "1e12c43d2ce1f42e": "Heavy",
   "6771cf4a43d40d0d": "High-End PC",
   "5fe482e934d436be": "Full Autonomy",
@@ -30375,6 +30382,7 @@
       "v": "v"
     }
   ],
+  "b51ec124b8915d6b": "Review · Self",
   "03cbedb7ee587e5b": [
     "Review · ",
     {
@@ -30382,6 +30390,7 @@
       "v": "v"
     }
   ],
+  "8565359725e1fada": "No separate review (self-check)",
   "735e8bcc17a5bb90": [
     "~",
     {
@@ -30643,8 +30652,8 @@
   "6610ff2f8cadb313": "Reopen this task before starting another worker",
   "e63046a5a243ba3c": "Held by PC budget",
   "297154abd5875d04": "Draft created without a task link",
-  "71f2f49c25df8067": [
-    "Creative decision saved for ",
+  "0f087aa69afd8a7a": [
+    "Decision saved for ",
     [
       "_gt_1"
     ]
@@ -30687,12 +30696,14 @@
   "5eb143fcfce2f9c5": "Milestone",
   "dd6ddefb747109fd": "Worker model",
   "c1fb7371a12d6774": "Verifier",
+  "0da86efe3b5cb099": "Verifier: Self-check",
   "2ec9f3f6f8bd464e": [
     "Verifier: ",
     [
       "label"
     ]
   ],
+  "c7a7a3af48a73b92": "No separate review (self-check)",
   "8b050c111e864441": "Task title",
   "f904dec48be1868f": "Effort level",
   "31fa5572ec3f87d7": [
@@ -30704,7 +30715,7 @@
   "3e59db9737ad1d1f": "PC resource load",
   "c21208a62ece0abd": "Estimated weekly quota %",
   "443bad8f28aac921": "Plain-English goal / summary of what this task accomplishes",
-  "cedbd54bbec0d8ce": "Owned files or folders for auto-start (comma separated)",
+  "a73490a5775f3138": "Owned files or folders (optional, only needed for parallel runs)",
   "34ba827bda3563a1": "Acceptance criteria (one bullet per line)",
   "132cd892f7648fba": "Search tasks & links...",
   "3da1eb1634f258ea": "Clear search text",
@@ -30748,7 +30759,7 @@
   "a65ad03dda72be9a": "All",
   "ca749b12449e9284": "Home",
   "3159c4f6f80940f4": "Inbox",
-  "1c31e1ed0ee847b3": "Playtest",
+  "2f4ef70d15027bb0": "Notes",
   "785e3bb997b6667f": "Discuss",
   "3ff3dc70aa94787d": "Modelo para los nuevos hilos de este proyecto.",
   "d7aedaf2fd73c419": "Modelo predeterminado para los nuevos hilos, seleccionado automáticamente. Los proyectos pueden anularlo.",
@@ -31013,7 +31024,7 @@
       "title"
     ]
   ],
-  "8b391cb6150ea8bd": "From playtest notes",
+  "4a2683357efb3787": "From session notes",
   "47507825adb59f56": [
     "Unlocks: ",
     [
@@ -31215,7 +31226,7 @@
       "v": "v"
     }
   ],
-  "32e3b027c678148e": "Playtest feedback · one requirement per line",
+  "2e2bfa18cd6a50ce": "Review feedback · one requirement per line",
   "a26c7390da20d1ff": "Regression found",
   "1ef3b117e4bcc98b": "Reopen with these criteria",
   "7c93b22e588eba27": "Save feedback & settings",
@@ -32655,6 +32666,19 @@
   "ce5c81a41b72193a": "Nueva tarea",
   "de8e981f2c52c84c": "PM Agent",
   "c24e68bdb3ed4840": "Save to ROADMAP.json",
+  "4bdfe38ad92a9235": [
+    "Start your roadmap for ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "611c9851b407f9cb": "Start your first project roadmap",
+  "2d82de7edf34a38c": "Turn goals into small, reviewable tasks stored in ROADMAP.json. Scan your repository to draft starter tasks, brainstorm with the PM agent first, or add a task manually.",
+  "68c12259ea4277ed": "Generate starter roadmap",
+  "f742c8de3924e45d": "Brainstorm first",
+  "609508e5b91a65c5": "Add a task manually",
+  "9e3827c7fddaf2ea": "Single-provider mode is active: tasks use same-provider or self-review, and tasks without owned paths run sequentially.",
   "3b23e39a43de1d91": "Categories",
   "598f3a01302edaf4": "Milestones",
   "6d7ada707cae4c31": "Conflicts",

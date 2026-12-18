@@ -157,7 +157,7 @@ function DecisionRow({
                       void submitCustom();
                     }
                   }}
-                  placeholder={gt`Dictate or type your exact creative direction...`}
+                  placeholder={gt`Dictate or type your exact decision...`}
                   className="w-full resize-y rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-ring"
                 />
               </TextFieldDictationCover>

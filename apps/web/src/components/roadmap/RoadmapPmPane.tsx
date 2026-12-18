@@ -73,6 +73,7 @@ export function RoadmapPmPane({
   paceSummary,
   pcStatus,
   pendingPrompt,
+  availableModels,
   onClearPendingPrompt,
   onSyncRoadmaps,
 }: {
@@ -86,6 +87,7 @@ export function RoadmapPmPane({
     readonly settings: PcResourceSettings;
   };
   readonly pendingPrompt: string | null;
+  readonly availableModels?: readonly RoadmapModelKey[];
   readonly onClearPendingPrompt: () => void;
   readonly onSyncRoadmaps: () => void;
 }) {
@@ -111,7 +113,15 @@ export function RoadmapPmPane({
   const scopeKey = isPortfolio
     ? PORTFOLIO_PM_SCOPE
     : `${activeProject.environmentId}:${activeProject.id}`;
-  const selectedPmModel: RoadmapModelKey = pmModels[scopeKey] ?? "gemini";
+  const modelPool =
+    availableModels && availableModels.length > 0 ? availableModels : ROADMAP_MODEL_ORDER;
+  const defaultPmModel: RoadmapModelKey = modelPool.includes("gemini")
+    ? "gemini"
+    : (modelPool[0] ?? "gemini");
+  const selectedPmModel: RoadmapModelKey = pmModels[scopeKey] ?? defaultPmModel;
+  const pmModelOptions = modelPool.includes(selectedPmModel)
+    ? modelPool
+    : [selectedPmModel, ...modelPool];
   const selectedPmEffort: RoadmapEffortLevel =
     pmEfforts[scopeKey] ?? ROADMAP_MODELS[selectedPmModel].defaultEffort;
   const hostProject = activeProject ?? allProjects[0] ?? null;
@@ -377,7 +387,7 @@ export function RoadmapPmPane({
               <SelectValue>{m(ROADMAP_MODELS[selectedPmModel].shortLabel)}</SelectValue>
             </SelectTrigger>
             <SelectPopup align="end" alignItemWithTrigger={false}>
-              {ROADMAP_MODEL_ORDER.map((key) => (
+              {pmModelOptions.map((key) => (
                 <SelectItem key={key} value={key}>
                   {m(ROADMAP_MODELS[key].label)}
                 </SelectItem>

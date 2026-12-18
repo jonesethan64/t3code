@@ -31,13 +31,13 @@ export const RESOURCE_PROFILE_META: Readonly<
     cost: { cpu: 1, gpu: 0, ram: 1 },
   },
   medium: {
-    label: msg("Medium (Unity/compile)"),
+    label: msg("Medium (compile / test)"),
     shortLabel: msg("Med Load"),
     color: "#f59e0b",
     cost: { cpu: 2, gpu: 1, ram: 2 },
   },
   heavy: {
-    label: msg("Heavy (UE/GPU/cook)"),
+    label: msg("Heavy (full build / GPU)"),
     shortLabel: msg("Heavy"),
     color: "#f43f5e",
     cost: { cpu: 4, gpu: 3, ram: 4 },
@@ -141,21 +141,20 @@ export function inferResourceProfile(input: {
     hay.includes("soak") ||
     hay.includes("blender") ||
     hay.includes("lumen") ||
-    hay.includes("metahuman") ||
-    hay.includes("standalone win64") ||
-    hay.includes("studio car")
+    hay.includes("standalone") ||
+    hay.includes("render") ||
+    hay.includes("docker") ||
+    hay.includes("video")
   ) {
     return "heavy";
   }
   if (
-    hay.includes("swingclimb") ||
-    hay.includes("car overhaul") ||
     hay.includes("smoke") ||
     hay.includes("shader") ||
-    hay.includes("tooncar") ||
     hay.includes(".asmdef") ||
-    hay.includes("ghost racer") ||
-    hay.includes("gauntlet")
+    hay.includes("compile") ||
+    hay.includes("benchmark") ||
+    hay.includes("e2e")
   ) {
     return "medium";
   }

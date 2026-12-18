@@ -10,7 +10,7 @@ import {
   XIcon,
   RotateCcwIcon,
 } from "lucide-react";
-import { phaseOf, startScope } from "@t3tools/shared/roadmap";
+import { NO_VERIFIER, phaseOf, startScope } from "@t3tools/shared/roadmap";
 import { Button } from "../ui/button";
 import { Select, SelectTrigger, SelectValue, SelectPopup, SelectItem } from "../ui/select";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
@@ -23,6 +23,8 @@ import {
   ROADMAP_EFFORT_LABELS,
   ROADMAP_EFFORT_ORDER,
   isRoadmapModelKey,
+  isRoadmapVerifierKey,
+  type RoadmapModelKey,
   type RoadmapTask,
   type TriageDecision,
 } from "./roadmapDashboard.logic";
@@ -55,6 +57,7 @@ export function TaskActions({
   pending,
   live,
   hold,
+  availableModels,
   update,
   triage,
   decide,
@@ -67,6 +70,7 @@ export function TaskActions({
   pending: boolean;
   live: boolean;
   hold: string | null;
+  availableModels?: readonly RoadmapModelKey[];
   update: (patch: RunSettings) => Promise<boolean>;
   triage?: (decision: TriageDecision) => void;
   decide: (approve: boolean) => void;
@@ -94,6 +98,20 @@ export function TaskActions({
   };
   const issue = autoStartIssue(t);
   const spec = ROADMAP_MODELS[t.model];
+  const modelPool =
+    availableModels && availableModels.length > 0 ? availableModels : ROADMAP_MODEL_ORDER;
+  const workerOptions = modelPool.includes(t.model) ? modelPool : [t.model, ...modelPool];
+  const crossProviderVerifiers = modelPool.filter(
+    (k) => ROADMAP_MODELS[k].instanceId !== spec.instanceId,
+  );
+  const sameProviderVerifiers = modelPool.filter(
+    (k) => ROADMAP_MODELS[k].instanceId === spec.instanceId,
+  );
+  const reviewerOptions: readonly RoadmapModelKey[] = [
+    ...crossProviderVerifiers,
+    ...sameProviderVerifiers,
+    ...(t.verifier !== NO_VERIFIER && !modelPool.includes(t.verifier) ? [t.verifier] : []),
+  ];
   const modelLabel = (key: RoadmapTask["model"]) => {
     const model = ROADMAP_MODELS[key];
     return (
@@ -126,7 +144,7 @@ export function TaskActions({
               <SelectValue>{modelLabel(t.model)}</SelectValue>
             </SelectTrigger>
             <SelectPopup align="start" alignItemWithTrigger={false}>
-              {ROADMAP_MODEL_ORDER.map((k) => (
+              {workerOptions.map((k) => (
                 <SelectItem key={k} value={k}>
                   {m(ROADMAP_MODELS[k].label)}
                 </SelectItem>
@@ -195,7 +213,7 @@ export function TaskActions({
             disabled={!editable || pending}
             value={t.verifier}
             onValueChange={(value) => {
-              if (isRoadmapModelKey(value)) update({ verifier: value });
+              if (isRoadmapVerifierKey(value)) update({ verifier: value });
             }}
           >
             <SelectTrigger
@@ -205,15 +223,20 @@ export function TaskActions({
               className="w-auto min-w-0"
             >
               <SelectValue>
-                <T>
-                  Review · <Var>{m(ROADMAP_MODELS[t.verifier].shortLabel)}</Var>
-                </T>
+                {t.verifier === NO_VERIFIER ? (
+                  <T>Review · Self</T>
+                ) : (
+                  <T>
+                    Review · <Var>{m(ROADMAP_MODELS[t.verifier].shortLabel)}</Var>
+                  </T>
+                )}
               </SelectValue>
             </SelectTrigger>
             <SelectPopup align="start" alignItemWithTrigger={false}>
-              {ROADMAP_MODEL_ORDER.filter(
-                (k) => ROADMAP_MODELS[k].instanceId !== spec.instanceId,
-              ).map((k) => (
+              <SelectItem value={NO_VERIFIER}>
+                <T>No separate review (self-check)</T>
+              </SelectItem>
+              {reviewerOptions.map((k) => (
                 <SelectItem key={k} value={k}>
                   {m(ROADMAP_MODELS[k].label)}
                 </SelectItem>

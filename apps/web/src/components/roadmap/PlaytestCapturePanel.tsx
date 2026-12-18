@@ -1,10 +1,10 @@
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { T, useGT, Var } from "gt-react";
 import {
-  Gamepad2Icon,
+  ListPlusIcon,
   MessageCircleIcon,
+  NotebookPenIcon,
   PlusIcon,
-  SparklesIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
@@ -93,7 +93,7 @@ export function PlaytestCapturePanel({
     environmentId: activeProject.environmentId,
     projectId: activeProject.id,
     ownerKey: `roadmap:playtest:${projectKey}`,
-    label: gt`Playtest notes (${{ project: activeProject.title }})`,
+    label: gt`Session notes (${{ project: activeProject.title }})`,
     text: notes,
     textareaRef,
     onTextChange: setNotes,
@@ -125,12 +125,12 @@ export function PlaytestCapturePanel({
     <section className="space-y-2.5 rounded-xl border border-foreground/20 bg-card/50 p-3.5 shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Gamepad2Icon className="size-4 text-foreground" />
+          <NotebookPenIcon className="size-4 text-foreground" />
           <div className="text-xs font-semibold text-foreground">
-            <T>Playtest Voice Notes</T>
+            <T>Session Notes</T>
           </div>
           <span className="text-3xs text-muted-foreground">
-            <T>Dictate while playing · auto-creates tasks &amp; asks you for creative decisions</T>
+            <T>Dictate observations while testing · turn them into tasks &amp; decisions</T>
           </span>
         </div>
 
@@ -162,7 +162,7 @@ export function PlaytestCapturePanel({
             size="xs"
             variant="ghost"
             onClick={appendTimestampBullet}
-            title={gt`Add a timestamped bullet for the next playtest observation`}
+            title={gt`Add a timestamped bullet for the next observation`}
           >
             <PlusIcon className="size-3" />
             <T>Timestamp</T>
@@ -172,7 +172,7 @@ export function PlaytestCapturePanel({
             size="icon-xs"
             variant="ghost"
             onClick={onClose}
-            aria-label={gt`Close playtest notes`}
+            aria-label={gt`Close session notes`}
           >
             <XIcon className="size-3.5" />
           </Button>
@@ -191,7 +191,7 @@ export function PlaytestCapturePanel({
               handleSubmit();
             }
           }}
-          placeholder={gt`Hit the mic to dictate while playtesting ${{ project: activeProject.title }} — e.g. "Slip timing still feels 2 frames too tight, camera shake on body shots is great, maybe add a subtle gold flash on counter hits..."`}
+          placeholder={gt`Hit the mic to dictate while testing ${{ project: activeProject.title }} - e.g. "Checkout validation message flickers on submit, sidebar collapse feels smooth, maybe add a keyboard shortcut for quick search..."`}
           className="w-full resize-y rounded-lg border border-border bg-background/80 px-3 py-2 text-xs leading-relaxed text-foreground outline-none focus:border-ring"
         />
       </TextFieldDictationCover>
@@ -237,7 +237,7 @@ export function PlaytestCapturePanel({
               size="xs"
               variant="ghost"
               onClick={() => setNotes("")}
-              aria-label={gt`Clear playtest notes`}
+              aria-label={gt`Clear session notes`}
             >
               <Trash2Icon className="size-3" />
               <T>Clear text</T>
@@ -254,7 +254,7 @@ export function PlaytestCapturePanel({
             disabled={!notes.trim()}
             onClick={handleSubmit}
           >
-            <SparklesIcon className="size-3" />
+            <ListPlusIcon className="size-3" />
             <T>Draft tasks in PM</T>
           </Button>
         </div>
