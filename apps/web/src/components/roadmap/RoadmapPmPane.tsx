@@ -31,8 +31,9 @@ import {
   TextFieldSpeechControls,
   useTextFieldSpeech,
 } from "../../speech/useTextFieldSpeech";
-import { useQuietThreadShell, useThreadShells } from "../../state/entities";
-import { threadEnvironment } from "../../state/threads";
+import { useAtomValue } from "@effect/atom-react";
+import { useQuietThreadShell } from "../../state/entities";
+import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import ChatView from "../ChatView";
 import { BackgroundThreadContext } from "../chat/backgroundThread";
@@ -124,7 +125,7 @@ export function RoadmapPmPane({
         )
       : null;
   const threadShell = useQuietThreadShell(scopedRef);
-  const allThreadShells = useThreadShells();
+  const allThreadShells = useAtomValue(environmentThreadShells.threadShellsAtom);
   const threadExists = storedRef !== null && threadShell !== null;
   const pmThreadIds = new Set(
     Object.values(pmThreads).map((ref) => `${ref.environmentId}:${ref.threadId}`),
